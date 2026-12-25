@@ -67,6 +67,13 @@ class DropHallucinations(unittest.TestCase):
     def test_zh_lock_drops_stock_english_filler(self):
         self.assertEqual(A._drop_hallucinations("Thank you.", "zh"), "")
 
+    def test_subtitle_credit_dropped_but_not_a_mention(self):
+        self.assertEqual(A._drop_hallucinations("字幕by索兰娅", "zh"), "")
+        for s in ("影片的字幕 by 誰負責要先確認",
+                  "字幕 by 誰負責要先確認，因為下週就要上線了",
+                  "字幕by索兰娅 好那我們開始今天的會議，先看上週的進度。"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
     def test_zh_lock_keeps_real_english_sentence(self):
         s = "Let me share my screen."
         self.assertEqual(A._drop_hallucinations(s, "zh"), s)
@@ -103,20 +110,6 @@ class DedupBoundary(unittest.TestCase):
     def test_short_overlap_not_clipped(self):
         s = "week, fine"
         self.assertEqual(A._dedup_boundary(s, from_cap=True), s)
-
-
-class PauseBoundary(unittest.TestCase):
-    def test_speech_then_silence_is_boundary(self):
-        self.assertTrue(A._is_pause_boundary(np.concatenate([tone(3), silence(2)])))
-
-    def test_continuous_speech_is_not(self):
-        self.assertFalse(A._is_pause_boundary(tone(5)))
-
-    def test_silence_only_is_not(self):
-        self.assertFalse(A._is_pause_boundary(silence(5)))
-
-    def test_too_short_is_not(self):
-        self.assertFalse(A._is_pause_boundary(np.concatenate([tone(0.5), silence(1.6)])))
 
 
 class Formatting(unittest.TestCase):

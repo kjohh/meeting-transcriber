@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import ctypes
 import io
 import json
 import logging
@@ -37,27 +38,20 @@ SAMPLE_RATE = 16000
 # transcription gets context.
 CHUNK_DURATION = 25.0           # seconds — hard cap when speech is continuous
 OVERLAP = 1.0                   # seconds — retained tail for context bleed
-SILENCE_THRESHOLD = 0.005       # Per-frame voice-activity threshold. Low so
-                                # individual frames of soft speech still
-                                # register as active.
-TRANSCRIBE_MIN_RMS = 0.012      # Whole-chunk RMS gate. Below this the chunk
-                                # is mostly ambient noise — don't send to
-                                # Whisper (it would hallucinate "字幕視聴",
-                                # "ご視聴ありがとうございました", etc).
-PAUSE_BODY_THRESHOLD = 0.012    # For pause-boundary detection: body must
-                                # have real speech (not just ambient noise).
-PAUSE_TAIL_THRESHOLD = 0.015    # Tail counts as silence when RMS is below
-                                # this — tolerates ambient noise.
-PAUSE_DURATION = 1.5            # seconds of silence required to trigger
-MIN_SPEECH = 2.0                # don't trigger before this much speech buffered
-VOICE_ACTIVITY_RATIO = 0.15     # min fraction of 100ms frames that must be
-                                # "active" (above SILENCE_THRESHOLD) before we
-                                # send a chunk to Whisper
-MIN_ACTIVE_SPEECH = 0.6         # seconds — absolute floor of real speech. A
-                                # short interjection ("對", "OK") sitting in a
-                                # long quiet 25s cap chunk has a low active
-                                # ratio but enough real speech to keep; the
-                                # ratio gate alone would discard it.
+PAUSE_DURATION = 1.5            # seconds without speech required to trigger
+MIN_SPEECH = 2.0                # don't trigger before this much audio buffered
+
+# Speech detection (Silero VAD, see "Speech detection" below). Loudness is not
+# used to decide what is speech: a level gate threw away quiet speakers whole
+# and took soft continuous speech for a pause.
+VAD_THRESHOLD = 0.5             # per-frame speech probability (Silero default)
+VAD_TARGET_RMS = 0.05           # level the detector's input is brought to…
+VAD_GAIN_MAX = 30.0             # …with at most this gain (about +30 dB)
+VAD_PROBE_STEP = 0.3            # seconds of new audio between pause checks
+MIN_ACTIVE_SPEECH = 0.1         # seconds of speech a chunk needs to be sent to
+                                # Whisper. Low so a lone "對" survives.
+SILENCE_THRESHOLD = 0.005       # per-frame RMS fallback, used only if the
+                                # detector can't be loaded
 
 PORT = 0  # real port assigned at launch (bound to a free one; see __main__)
 
@@ -85,9 +79,6 @@ MIC_GATE_GRACE = 3.0      # seconds. Mic samples are withheld until system audio
 # ── Chunk worker ──
 CHUNK_POLL = 0.1          # chunk-loop poll interval (matches the 100ms block
                           # cadence; tighter pause-boundary detection than 0.3s)
-PAUSE_REL_DROP = 0.45     # tail counts as a pause when its RMS drops below this
-                          # fraction of the body RMS — relative test so a raised
-                          # noise floor (typing/fan) doesn't defeat boundary cuts
 
 # ── Prompt conditioning ──
 PROMPT_CHAIN_CHARS = 160  # chars of prior transcript carried as cross-chunk
@@ -1006,11 +997,10 @@ def _pool_ready() -> str:
 
 
 def _pool_transcribe(audio: np.ndarray, language: str, prompt: str) -> str:
-    kw: dict = {}
-    if language and language != "auto":
-        kw["language"] = language
-    if prompt:
-        kw["initial_prompt"] = prompt
+    # Always pass both: pywhispercpp keeps every parameter for later calls, and
+    # whisper.cpp's default language is "en". Leaving them out made "auto" mean
+    # English (or the previous session's language) and reused an old prompt.
+    kw: dict = {"language": language or "auto", "initial_prompt": prompt or ""}
     try:
         # NOTE: whisper.cpp's beam_search param needs BOTH keys; beam_size
         # alone raises KeyError 'patience' and silently drops to greedy.
@@ -1021,6 +1011,105 @@ def _pool_transcribe(audio: np.ndarray, language: str, prompt: str) -> str:
         # A pywhispercpp build that rejects the extra params: plain decode.
         segments = _pool_model.transcribe(audio, **kw)
     return " ".join(t for t in (seg.text.strip() for seg in segments) if t)
+
+
+# ─── Speech detection ────────────────────────────────────────────────────────
+#
+# Silero VAD, run by the whisper.cpp library that pywhispercpp already ships
+# (its Python binding for these functions can't return the context, so they
+# are called through ctypes). About 1 ms per second of audio on one CPU
+# thread, and ctypes releases the GIL, so it runs in this process.
+
+VAD_MODEL_FILE = os.path.join(_resource_dir(), "assets", "ggml-silero-v6.2.0.bin")
+VAD_FRAME = 512  # samples per probability (32 ms)
+
+
+class _VadContextParams(ctypes.Structure):
+    """struct whisper_vad_context_params in whisper.h, passed by value. Nothing
+    checks that it matches the library, so compare it on every pywhispercpp
+    upgrade (requirements.txt pins the version for this reason)."""
+    _fields_ = [("n_threads", ctypes.c_int), ("use_gpu", ctypes.c_bool),
+                ("gpu_device", ctypes.c_int)]
+
+
+# Module-level because whisper.cpp keeps the pointer for the life of the
+# process: owned by a SpeechDetector that failed to load, it would be freed and
+# the next whisper call would crash.
+_SILENT_LOG = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)(lambda *_: None)
+
+
+class SpeechDetector:
+    def __init__(self, model_path: str) -> None:
+        import _pywhispercpp
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(model_path)
+        floats = ctypes.POINTER(ctypes.c_float)
+        # Resolves the symbols in the libwhisper this extension is linked to,
+        # wherever the wheel or the .app bundle put it.
+        lib = ctypes.CDLL(_pywhispercpp.__file__)
+        for name, res, args in (
+            ("whisper_vad_init_from_file_with_params", ctypes.c_void_p, [ctypes.c_char_p, _VadContextParams]),
+            ("whisper_vad_detect_speech", ctypes.c_bool, [ctypes.c_void_p, floats, ctypes.c_int]),
+            ("whisper_vad_n_probs", ctypes.c_int, [ctypes.c_void_p]),
+            ("whisper_vad_probs", floats, [ctypes.c_void_p]),
+        ):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = res, args
+        # whisper.cpp logs two lines per call; the worker process that writes
+        # whisper.log has its own copy of the library and is not affected.
+        lib.whisper_log_set(_SILENT_LOG, None)
+        self._lib, self._floats, self._lock = lib, floats, threading.Lock()
+        self._ctx = lib.whisper_vad_init_from_file_with_params(
+            os.fsencode(model_path), _VadContextParams(1, False, 0))
+        if not self._ctx:
+            raise RuntimeError("could not load the speech detection model")
+
+    def probs(self, audio: np.ndarray) -> np.ndarray:
+        """Speech probability of each VAD_FRAME of *audio*."""
+        a = np.ascontiguousarray(audio, dtype=np.float32)
+        with self._lock:
+            if not self._lib.whisper_vad_detect_speech(self._ctx, a.ctypes.data_as(self._floats), len(a)):
+                raise RuntimeError("speech detection failed")
+            n = self._lib.whisper_vad_n_probs(self._ctx)
+            return np.ctypeslib.as_array(self._lib.whisper_vad_probs(self._ctx), (n,)).copy()
+
+
+_speech_detector: Optional[SpeechDetector] = None
+_speech_detector_failed = False
+_speech_detector_lock = threading.Lock()
+
+
+def _get_speech_detector() -> Optional[SpeechDetector]:
+    global _speech_detector, _speech_detector_failed
+    with _speech_detector_lock:
+        if _speech_detector is None and not _speech_detector_failed:
+            try:
+                _speech_detector = SpeechDetector(VAD_MODEL_FILE)
+            except Exception:
+                _speech_detector_failed = True
+                log.exception("speech detector unavailable, falling back to a loudness check")
+        return _speech_detector
+
+
+def _speech_frames(audio: np.ndarray) -> np.ndarray:
+    """One bool per VAD_FRAME of *audio*: does it contain speech?"""
+    if len(audio) < VAD_FRAME:
+        return np.zeros(0, bool)
+    rms = float(np.sqrt(np.mean(audio ** 2)))
+    if rms <= 0:
+        return np.zeros(len(audio) // VAD_FRAME, bool)
+    detector = _get_speech_detector()
+    if detector is not None:
+        try:
+            return detector.probs(audio * min(VAD_TARGET_RMS / rms, VAD_GAIN_MAX)) > VAD_THRESHOLD
+        except Exception:
+            log.exception("speech detection failed, using the loudness check for this audio")
+    n = len(audio) // VAD_FRAME
+    return np.sqrt(np.mean(audio[: n * VAD_FRAME].reshape(n, VAD_FRAME) ** 2, axis=1)) > SILENCE_THRESHOLD
+
+
+def _speech_seconds(frames: np.ndarray) -> float:
+    return float(np.count_nonzero(frames)) * VAD_FRAME / SAMPLE_RATE
 
 
 class LocalWhisperWorker:
@@ -1534,7 +1623,7 @@ def _flush_pending_audio():
         _mic_buf.clear()
     audio = _mix_buffers(sa, ma)
     if len(audio) > SAMPLE_RATE // 2:
-        _queue_chunk(audio, "flush", "flush chunk")
+        _queue_chunk(audio, "flush", "flush chunk", time.time() - len(audio) / SAMPLE_RATE)
 
 
 @app.route("/stop", methods=["POST"])
@@ -1909,6 +1998,21 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
+_sys_aligns = 0  # times _align_sys_buf padded; see _chunk_worker
+
+
+def _align_sys_buf(incoming: int) -> None:
+    """A capture that (re)connects starts later than the mic. Fill the gap with
+    silence, so its audio lines up with the mic in the mix and the missing
+    stretch isn't read as the remote side having stopped talking. Caller holds
+    _buf_lock."""
+    global _sys_aligns
+    gap = sum(map(len, _mic_buf)) - sum(map(len, _sys_buf)) - incoming
+    if gap > SAMPLE_RATE // 5:  # smaller is callback timing, not a late start
+        _sys_buf.append(np.zeros(gap, np.float32))
+        _sys_aligns += 1
+
+
 def _read_sys_stdout(proc):
     """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
     until EOF (proc died / was killed), we stop recording, OR we enter pause.
@@ -1939,6 +2043,8 @@ def _read_sys_stdout(proc):
             continue
         samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
         with _buf_lock:
+            if tick == 0:
+                _align_sys_buf(len(samples))
             _sys_buf.append(samples)
         tick += 1
         if tick % 2 == 0:
@@ -2086,13 +2192,9 @@ def _mic_cb(indata, frames, time_info, status):
             _broadcast("level", {"mic": _mic_level, "sys": _sys_level})
 
 
-def _mix_buffers(sa: np.ndarray, ma: np.ndarray, update_gain: bool = True) -> np.ndarray:
-    """Mix sys + mic, falling back to whichever is non-empty.
-
-    update_gain=False computes the loudness-match gains for THIS mix without
-    advancing the EMA state — used by the chunk worker's pause-boundary probe,
-    which runs every poll. Advancing the EMA there (10×/s) would defeat the
-    cross-chunk smoothing; the EMA is updated exactly once per emitted chunk."""
+def _mix_buffers(sa: np.ndarray, ma: np.ndarray) -> np.ndarray:
+    """Mix sys + mic, falling back to whichever is non-empty. Call it once per
+    emitted chunk: each call advances the cross-chunk gain smoothing."""
     if len(sa) == 0 and len(ma) == 0:
         return np.array([], np.float32)
     if len(sa) == 0:
@@ -2103,10 +2205,8 @@ def _mix_buffers(sa: np.ndarray, ma: np.ndarray, update_gain: bool = True) -> np
     # Per-stream, noise-gated loudness match so the quieter party (close-mic user
     # vs post-gain remote, or vice-versa) isn't summed near the noise floor and
     # gated out. Gain is EMA-smoothed across emitted chunks so levels don't pump.
-    gs = _stream_gain(sa, _mix_gain_sys)
-    gm = _stream_gain(ma, _mix_gain_mic)
-    if update_gain:
-        _mix_gain_sys, _mix_gain_mic = gs, gm
+    gs = _mix_gain_sys = _stream_gain(sa, _mix_gain_sys)
+    gm = _mix_gain_mic = _stream_gain(ma, _mix_gain_mic)
     # Zero-pad to the LONGER stream (don't truncate to the shorter — that
     # silently dropped the tail of whichever stream was ahead).
     n = max(len(sa), len(ma))
@@ -2131,14 +2231,7 @@ def _stream_gain(stream: np.ndarray, prev_gain: float) -> float:
     if len(stream) == 0:
         return prev_gain
     rms = float(np.sqrt(np.mean(stream ** 2)))
-    # Voice-activity check: fraction of 100ms frames above the speech threshold.
-    frame = int(SAMPLE_RATE * 0.1)
-    active_ratio = 0.0
-    if len(stream) >= frame:
-        nf = len(stream) // frame
-        fr = np.sqrt(np.mean(stream[: nf * frame].reshape(nf, frame) ** 2, axis=1))
-        active_ratio = float(np.count_nonzero(fr > SILENCE_THRESHOLD)) / nf
-    if rms > TRANSCRIBE_MIN_RMS and active_ratio >= VOICE_ACTIVITY_RATIO:
+    if rms > 0 and _speech_seconds(_speech_frames(stream)) >= MIN_ACTIVE_SPEECH:
         target = min(MIX_TARGET_RMS / rms, MIX_GAIN_MAX)
         target = max(target, 0.25)  # don't over-attenuate a loud stream
     else:
@@ -2162,25 +2255,39 @@ def _should_trigger(buf_len: int) -> tuple[bool, str]:
     return False, ""
 
 
-def _is_pause_boundary(audio: np.ndarray) -> bool:
-    """Check whether the tail of *audio* is silent and the body had speech —
-    indicating a natural sentence boundary (idea from lazy-take-notes)."""
-    pause_samples = int(SAMPLE_RATE * PAUSE_DURATION)
-    if len(audio) < pause_samples + int(SAMPLE_RATE * MIN_SPEECH):
-        return False
-    tail = audio[-pause_samples:]
-    body = audio[:-pause_samples]
-    tail_rms = float(np.sqrt(np.mean(tail ** 2)))
-    body_rms = float(np.sqrt(np.mean(body ** 2)))
-    if body_rms < PAUSE_BODY_THRESHOLD:
-        return False  # no real speech in the body — not a sentence boundary
-    # Boundary = the tail went quiet RELATIVE to the body. A purely absolute
-    # threshold fails under steady background noise (typing/fan) that keeps the
-    # floor elevated, so the speaker's pause never registers and the chunk runs
-    # to the 25s hard cap. The relative drop catches "the speaker stopped" even
-    # when the noise floor is high; the absolute threshold still short-circuits
-    # genuinely quiet tails.
-    return tail_rms < PAUSE_TAIL_THRESHOLD or tail_rms < body_rms * PAUSE_REL_DROP
+class PauseDetector:
+    """Decides when the speaker has stopped, over the chunk being buffered.
+
+    check() looks only at audio it hasn't seen plus the last PAUSE_DURATION,
+    so its cost doesn't grow with the buffer. Both streams are checked
+    separately: noise on one can't hide speech on the other."""
+
+    _CONTEXT = int(SAMPLE_RATE * 0.5)  # lead-in the detector needs to settle
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        """Call whenever the buffers are emptied or cut."""
+        self._scanned = 0
+        self._heard_speech = False
+
+    def check(self, *streams: np.ndarray) -> bool:
+        """True when there was speech and the last PAUSE_DURATION has none."""
+        n = max(len(s) for s in streams)
+        if n - self._scanned < int(SAMPLE_RATE * VAD_PROBE_STEP):
+            return False
+        tail = n - int(SAMPLE_RATE * PAUSE_DURATION)
+        start = max(0, min(self._scanned, tail) - self._CONTEXT)
+        self._scanned = n
+        tail_quiet = True
+        for s in streams:
+            frames = _speech_frames(s[start:])
+            if _speech_seconds(frames) >= MIN_ACTIVE_SPEECH:
+                self._heard_speech = True
+            if _speech_seconds(frames[max(0, tail - start) // VAD_FRAME:]) >= MIN_ACTIVE_SPEECH:
+                tail_quiet = False
+        return self._heard_speech and tail_quiet
 
 
 def _build_prompt(vocab: str) -> str:
@@ -2385,6 +2492,11 @@ def _drop_hallucinations(text: str, language: str) -> str:
     if all(_normalize_en(s) in drop_set for s in sents):
         return ""
 
+    # Subtitle credit ("字幕by索兰娅"): any name can follow. Only when that is the
+    # whole text, so speech after it, or about subtitles, is kept.
+    if re.fullmatch(r'字幕\s*by\s*\S{1,6}', text, re.IGNORECASE):
+        return ""
+
     # (B) Chinese/Japanese boilerplate — match the normalized WHOLE text (these
     # are punctuation-free run-ons). Drop only when the boilerplate dominates the
     # chunk (>= coverage), so a passing mention of 字幕/訂閱 in a real sentence
@@ -2548,17 +2660,27 @@ def _best_cut_index(audio: np.ndarray) -> Optional[int]:
     return cut
 
 
-def _queue_chunk(mixed: np.ndarray, reason: str, drop_label: str):
-    """Enqueue (audio, reason); on a full queue, drop but leave a PERSISTENT,
+def _queue_chunk(mixed: np.ndarray, reason: str, drop_label: str, started: float):
+    """Enqueue (audio, reason, *started* = epoch time of its first sample); on a full queue, drop but leave a PERSISTENT,
     timestamped gap marker in the transcript (not just a 0.3s status flash) so
     the lost span is locatable and survives into the saved file."""
     try:
-        _transcribe_queue.put((mixed, reason), timeout=2)
+        _transcribe_queue.put((mixed, reason, started), timeout=2)
     except queue.Full:
         secs = max(1, round(len(mixed) / SAMPLE_RATE))
         print(f"WARN: transcribe queue full, dropping {drop_label} (~{secs}s)", file=sys.stderr)
-        _append_line(f"⚠ 略過約 {secs} 秒音訊：轉錄跟不上錄音速度", tag="dropped")
+        _append_line(f"⚠ 略過約 {secs} 秒音訊：轉錄跟不上錄音速度", tag="dropped",
+                     ts=_clock(started))
         _set_status("⚠ 轉錄跟不上速度，跳過一段")
+
+
+def _drop_front(buf: list[np.ndarray], n: int) -> None:
+    """Remove the first *n* samples of a list of blocks. Caller holds _buf_lock."""
+    while n > 0 and buf:
+        if len(buf[0]) > n:
+            buf[0] = buf[0][n:]
+            return
+        n -= len(buf.pop(0))
 
 
 def _chunk_worker(api_key: str):
@@ -2572,6 +2694,7 @@ def _chunk_worker(api_key: str):
     overlap_samples = int(SAMPLE_RATE * OVERLAP)
     _prompt_chain.clear()
     last_pause_state = False
+    pause = PauseDetector()
 
     while _recording:
         time.sleep(CHUNK_POLL)
@@ -2581,55 +2704,66 @@ def _chunk_worker(api_key: str):
             # worker (not a separate thread) so it can't race the trigger.
             if not last_pause_state:
                 _flush_pending_audio()
+                pause.reset()
             last_pause_state = True
             continue
         last_pause_state = False
 
-        mixed = None
+        # Only the snapshot and the removal at the end hold _buf_lock. The mic
+        # callback needs it every 100 ms, and speech detection on a full chunk
+        # takes about that long. Safe because during a session the callbacks
+        # only append and only this thread removes: the snapshot stays the
+        # front of the buffers.
         with _buf_lock:
-            sys_len = sum(len(x) for x in _sys_buf)
-            mic_len = sum(len(x) for x in _mic_buf)
-            buf_len = sys_len if sys_len else mic_len
+            sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
+            aligns = _sys_aligns
+        now = time.time()
+        # The longer stream: when system audio stops for good it can leave a
+        # short remainder behind, and going by that alone would hold back
+        # everything the mic records until /stop.
+        buf_len = max(sum(map(len, sys_blocks)), sum(map(len, mic_blocks)))
+        trigger, reason = _should_trigger(buf_len)
+        if not trigger:
+            continue
 
-            trigger, reason = _should_trigger(buf_len)
-            if not trigger:
-                continue
+        sa = np.concatenate(sys_blocks) if sys_blocks else np.array([], np.float32)
+        ma = np.concatenate(mic_blocks) if mic_blocks else np.array([], np.float32)
+        if reason == "pause-check" and not pause.check(sa, ma):
+            continue
+        pause.reset()
+        started = now - buf_len / SAMPLE_RATE
 
-            sa = np.concatenate(_sys_buf) if _sys_buf else np.array([], np.float32)
-            ma = np.concatenate(_mic_buf) if _mic_buf else np.array([], np.float32)
+        # We're emitting a chunk — build the mix once, advancing the EMA gains
+        # exactly once per emitted chunk (not per poll).
+        mixed = _mix_buffers(sa, ma)
+        if reason == "pause-check":
+            # Sentence ended — take everything. A stale-speech tail would
+            # prime a phantom silent chunk and Whisper would hallucinate.
+            used_sys, used_mic = len(sa), len(ma)
+            reason = "pause"
+        else:  # 'cap' — continuous speech hit the hard cap.
+            cut = _best_cut_index(mixed)
+            if cut is not None:
+                # Cut at an inter-word gap and carry the remainder forward
+                # (no overlap → no seam echo → no dedup needed downstream).
+                mixed = mixed[:cut]
+                used_sys, used_mic = min(cut, len(sa)), min(cut, len(ma))
+                reason = "cap-clean"
+            else:
+                # No good gap — keep a 1s overlap tail for context; the seam
+                # echo is stripped downstream by _dedup_boundary (from_cap).
+                used_sys, used_mic = (n - overlap_samples if n > overlap_samples else n
+                                      for n in (len(sa), len(ma)))
+                reason = "cap"
+        with _buf_lock:
+            if _sys_aligns != aligns:
+                # System audio reconnected since the snapshot and was padded up
+                # to the mic, including the part removed here.
+                used_sys = used_mic
+            _drop_front(_sys_buf, used_sys)
+            _drop_front(_mic_buf, used_mic)
 
-            if reason == "pause-check":
-                # Probe WITHOUT advancing the gain EMA (this runs every poll).
-                if not _is_pause_boundary(_mix_buffers(sa, ma, update_gain=False)):
-                    continue
-
-            # We're emitting a chunk — build the mix once, advancing the EMA gains
-            # exactly once per emitted chunk (not per poll).
-            mixed = _mix_buffers(sa, ma, update_gain=True)
-
-            if reason == "pause-check":
-                # Sentence ended — clear everything. A stale-speech tail would
-                # prime a phantom silent chunk and Whisper would hallucinate.
-                _sys_buf.clear()
-                _mic_buf.clear()
-                reason = "pause"
-            else:  # 'cap' — continuous speech hit the hard cap.
-                cut = _best_cut_index(mixed)
-                if cut is not None:
-                    # Cut at an inter-word gap and carry the remainder forward
-                    # (no overlap → no seam echo → no dedup needed downstream).
-                    mixed = mixed[:cut]
-                    _sys_buf[:] = [sa[cut:]] if len(sa) > cut else []
-                    _mic_buf[:] = [ma[cut:]] if len(ma) > cut else []
-                    reason = "cap-clean"
-                else:
-                    # No good gap — keep a 1s overlap tail for context; the seam
-                    # echo is stripped downstream by _dedup_boundary (from_cap).
-                    _sys_buf[:] = [sa[-overlap_samples:]] if len(sa) > overlap_samples else []
-                    _mic_buf[:] = [ma[-overlap_samples:]] if len(ma) > overlap_samples else []
-                    reason = "cap"
-
-        _queue_chunk(mixed, reason, "chunk")
+        _queue_chunk(mixed, reason, "chunk", started)
         _broadcast("queue", _transcribe_queue.qsize())
 
     # Final flush after /stop sets _recording=False.
@@ -2653,8 +2787,8 @@ def _transcribe_consumer(api_key: str):
                 break
             continue
         try:
-            audio, reason = item if isinstance(item, tuple) else (item, "flush")
-            _transcribe(audio, api_key, reason)
+            audio, reason, started = item
+            _transcribe(audio, api_key, reason, started)
             _broadcast("queue", _transcribe_queue.qsize())
         except Exception as e:
             print(f"transcribe failed: {e}", file=sys.stderr)
@@ -2745,48 +2879,31 @@ def _maybe_translate(text: str, api_key: str) -> str:
         return "⚠ 翻譯失敗"
 
 
-def _transcribe(audio: np.ndarray, api_key: str, reason: str = "flush"):
+def _clock(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
+
+
+def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float):
     """Transcribe *audio*, dispatching to cloud (Groq) or local (whisper.cpp)
     based on `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
-    overlap → boundary dedup runs; everything else has no seam)."""
+    overlap → boundary dedup runs; everything else has no seam). *started* is
+    the epoch time of the first sample; the line is stamped with the moment
+    speech begins, not with when its transcription happens to run."""
     global _transcribing
 
-    # Two-layer silence gate against Whisper hallucination on near-silent input:
-    #   (1) Overall RMS too low → entire chunk is quiet.
-    #   (2) Voice-activity ratio: fraction of 100ms frames that exceed the
-    #       speech threshold. Whisper hallucinates on brief-speech-then-silence.
-    # Thresholds tuned permissive (catch soft speech) — repetition_trim +
-    # loop detection still handle the false-positive case.
-    def _gated(weak: bool):
-        # When a chunk is gated out but had some audible (non-silence) energy,
-        # leave a faint hint so the user knows audio was skipped rather than
-        # assuming silence — instead of silently swallowing a quiet speaker.
-        if weak and _recording:
+    # Whisper makes text up when there is nothing to transcribe (it can even
+    # print its own prompt), so a chunk without speech is never sent.
+    frames = _speech_frames(audio)
+    speech = _speech_seconds(frames)
+    if speech < MIN_ACTIVE_SPEECH:
+        # A trace of speech: leave a faint hint instead of saying nothing.
+        if speech > 0 and _recording:
             _set_status("偵測到微弱聲音，未轉錄")
         else:
             _restore_idle_status()
-
-    rms = float(np.sqrt(np.mean(audio ** 2)))
-    if rms < TRANSCRIBE_MIN_RMS:
-        _gated(weak=rms >= SILENCE_THRESHOLD)
         return
 
-    frame = int(SAMPLE_RATE * 0.1)  # 100 ms frames
-    if len(audio) >= frame * 4:
-        frame_count = len(audio) // frame
-        frames = audio[: frame_count * frame].reshape(frame_count, frame)
-        frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
-        active_frames = int(np.count_nonzero(frame_rms > SILENCE_THRESHOLD))
-        active_ratio = active_frames / frame_count
-        active_seconds = active_frames * 0.1
-        # Drop only when the ratio is low AND there's little absolute speech.
-        # A short interjection in a long quiet cap chunk has a low ratio but
-        # enough real speech (>= MIN_ACTIVE_SPEECH) to keep.
-        if active_ratio < VOICE_ACTIVITY_RATIO and active_seconds < MIN_ACTIVE_SPEECH:
-            _gated(weak=active_seconds > 0)
-            return
-
-    ts = datetime.now().strftime("%H:%M:%S")
+    ts = _clock(started + int(np.argmax(frames)) * VAD_FRAME / SAMPLE_RATE)
     _transcribing = True
     _broadcast("transcribing", True)
     _set_status("轉錄中…")
