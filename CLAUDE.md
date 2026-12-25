@@ -88,6 +88,7 @@ Sparkle 2.10.0（`build-app.sh` 釘版本 + SHA256 下載到 build-cache）包�
 - 私鑰只在發版那台的鑰匙圈：`scripts/sparkle-keys.sh` 建立（重跑會沿用既有的）。私鑰遺失 = 已安裝的版本再也無法 App 內更新，要另外備份（`generate_keys -x`）。
 - `release.sh` 用 `sign_update` 簽 dmg、產生只含最新一版的 `appcast.xml`，跟 dmg 一起上傳。
 - **dmg 從 Cloudflare R2 下載，不是 GitHub**（2026-10-14 實測台灣下載 GitHub release 0.06–0.12 MB/s，R2 約 8 MB/s）。bucket `kylehsia-downloads`、網域 `downloads.kylehsia.com`：`meeting-transcriber/<版本>/` 每版一份（immutable），`latest/` 給 README（快取 5 分鐘）。appcast 的 enclosure 指向 R2 的版本路徑，**appcast 本身留在 GitHub**——已安裝的 App 的 `SUFeedURL` 寫死在 GitHub，換掉舊版就找不到更新。R2 只留最近 5 版（免費額度 10GB），發版時刪掉第 6 新的。`sparkle:version` 對應 CFBundleVersion（= APP_VERSION）。
+- **產品頁**在另一個 repo `kylehsia-apps`（`site/meeting-transcriber/`，刻意不放首頁）。每次發版都要在它的 `changelog/index.html` 加一段 `<section id="v版本號">`，Sparkle 更新視窗的「完整說明」連到那裡。
 - `start_sparkle()` 在主執行緒啟動 `SPUStandardUpdaterController`；選單「檢查更新…」呼叫 `checkForUpdates:`。Sparkle 的介面用 App 的 zh_TW。
 - 本機測試：`MT_SPARKLE_PUBLIC_KEY` / `MT_SPARKLE_FEED_URL` 覆寫金鑰與更新來源；用 `generate_keys --account <測試名>` 做拋棄式金鑰，測完從鑰匙圈刪掉。
 

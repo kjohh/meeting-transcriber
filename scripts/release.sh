@@ -76,7 +76,9 @@ fi
 PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
 NOTES=$(git log --no-merges --format='<li>%s</li>' ${PREV_TAG:+$PREV_TAG..}HEAD | head -30 \
         | sed 's/&/\&amp;/g; s/<\([^l/]\)/\&lt;\1/g')
-REPO_URL="https://github.com/kjohh/meeting-transcriber"
+# Hand-written release notes, one <section id="vX.Y.Z"> per version, in the
+# kylehsia-apps repo. Add the new section when releasing.
+CHANGELOG_URL="https://apps.kylehsia.com/meeting-transcriber/changelog/"
 
 # Upload the dmg to R2 before anything points at it. Each version gets its
 # own immutable path, which the appcast links to. latest/ (the stable link
@@ -123,7 +125,7 @@ cat > "$APPCAST" <<XML
       <sparkle:version>${BUILD}</sparkle:version>
       <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>${MIN_OS}</sparkle:minimumSystemVersion>
-      <description><![CDATA[<ul>${NOTES}</ul><p><a href="${REPO_URL}/releases/tag/${TAG}">完整說明</a></p>]]></description>
+      <description><![CDATA[<ul>${NOTES}</ul><p><a href="${CHANGELOG_URL}#v${VERSION}">完整說明</a></p>]]></description>
       <enclosure url="${DMG_URL}"
                  type="application/octet-stream" ${SIG_ATTRS} />
     </item>
