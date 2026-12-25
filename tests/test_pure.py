@@ -67,6 +67,11 @@ class DropHallucinations(unittest.TestCase):
     def test_zh_lock_drops_stock_english_filler(self):
         self.assertEqual(A._drop_hallucinations("Thank you.", "zh"), "")
 
+    def test_subtitle_credit_dropped_but_not_a_mention(self):
+        self.assertEqual(A._drop_hallucinations("字幕by索兰娅", "zh"), "")
+        s = "影片的字幕 by 誰負責要先確認"
+        self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
     def test_zh_lock_keeps_real_english_sentence(self):
         s = "Let me share my screen."
         self.assertEqual(A._drop_hallucinations(s, "zh"), s)

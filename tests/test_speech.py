@@ -4,6 +4,7 @@ chunking when one stream dies, timestamps, and the local decoder's parameters.
 fixtures/jfk.wav is the public-domain sample from whisper.cpp (11 s, 16 kHz).
 """
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -65,6 +66,26 @@ class SpeechDetection(unittest.TestCase):
             self.assertFalse(A._speech_frames(silence(2)).any())
 
 
+    def test_failed_load_does_not_break_later_whisper_calls(self):
+        # In a child process: the failure this guards against is a segfault.
+        code = ("import gc, app as A\n"
+                "try: A.SpeechDetector('/nonexistent.bin')\n"
+                "except FileNotFoundError: pass\n"
+                "bad = A.os.path.join(A._resource_dir(), 'requirements.txt')\n"
+                "try: A.SpeechDetector(bad)\n"
+                "except RuntimeError: pass\n"
+                "gc.collect()\n"
+                # Any whisper call that logs; a new SpeechDetector would hide it.
+                "import _pywhispercpp as w\n"
+                "import ctypes\n"
+                "f = ctypes.CDLL(w.__file__).whisper_vad_init_from_file_with_params\n"
+                "f.restype, f.argtypes = ctypes.c_void_p, [ctypes.c_char_p, A._VadContextParams]\n"
+                "f(b'/nonexistent.bin', A._VadContextParams(1, False, 0))\n")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.assertEqual(r.returncode, 0, r.stderr[-500:])
+
+
 def pause_at(*streams):
     """Feed the streams in 100 ms steps; the time of the first pause, or None."""
     det = A.PauseDetector()
@@ -124,6 +145,51 @@ class ChunkWorker(unittest.TestCase):
     def test_mic_keeps_being_cut_when_system_audio_stalls(self):
         self.assertGreaterEqual(len(self._run(sys_left=0)), 4)
         self.assertGreaterEqual(len(self._run(sys_left=1)), 4)
+
+
+    def test_lock_is_not_held_during_speech_detection(self):
+        held = []
+        real = A._speech_frames
+
+        def spy(audio):
+            held.append(A._buf_lock.locked())
+            return real(audio)
+
+        with mock.patch.object(A, "_speech_frames", spy):
+            self._run(sys_left=0, seconds=8)
+        self.assertTrue(held)
+        self.assertFalse(any(held))
+
+    def test_every_sample_is_sent_once_across_cap_cuts(self):
+        # 60 s without a pause, appended while the worker is cutting.
+        audio = np.resize(NONSTOP, 60 * SR)
+        got = []
+        with mock.patch.object(A, "_queue_chunk", lambda m, r, d, t: got.append((m, r))), \
+                mock.patch.object(A, "_mix_buffers", lambda sa, ma: ma), \
+                mock.patch.object(A, "CHUNK_POLL", 0.001):
+            A._sys_buf.clear()
+            A._mic_buf.clear()
+            A._recording, A._paused = True, False
+            t = threading.Thread(target=A._chunk_worker, args=("",))
+            t.start()
+            try:
+                for i in range(0, len(audio), SR // 10):
+                    with A._buf_lock:
+                        A._mic_buf.append(audio[i: i + SR // 10])
+                    time.sleep(0.003)
+            finally:
+                A._recording = False
+                t.join(10)
+        self.assertGreaterEqual(sum(r == "cap-clean" for _, r in got), 2)
+        np.testing.assert_array_equal(np.concatenate([m for m, _ in got]), audio)
+
+    def test_late_system_audio_is_lined_up_with_the_mic(self):
+        with mock.patch.object(A, "_sys_buf", []), \
+                mock.patch.object(A, "_mic_buf", [silence(2)]):
+            A._align_sys_buf(SR // 10)
+            self.assertEqual(sum(map(len, A._sys_buf)), 2 * SR - SR // 10)
+            A._align_sys_buf(SR // 10)  # already lined up
+            self.assertEqual(len(A._sys_buf), 1)
 
 
 class TranscribeChunk(unittest.TestCase):

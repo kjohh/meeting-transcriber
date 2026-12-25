@@ -6,6 +6,8 @@ numpy~=2.4
 groq~=1.2
 flask~=3.1
 pywebview~=6.2
-pywhispercpp~=1.4
+# Exact: app.py passes one of its C structs by hand (_VadContextParams). Compare
+# that struct with whisper.h before changing the version.
+pywhispercpp==1.5.1
 pyobjc-framework-AVFoundation~=12.1
 pyobjc-framework-Security~=12.1

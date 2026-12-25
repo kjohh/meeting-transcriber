@@ -49,7 +49,7 @@ VAD_TARGET_RMS = 0.05           # level the detector's input is brought to…
 VAD_GAIN_MAX = 30.0             # …with at most this gain (about +30 dB)
 VAD_PROBE_STEP = 0.3            # seconds of new audio between pause checks
 MIN_ACTIVE_SPEECH = 0.1         # seconds of speech a chunk needs to be sent to
-                                # Whisper. Low so a lone "對" / "OK" survives.
+                                # Whisper. Low so a lone "對" survives.
 SILENCE_THRESHOLD = 0.005       # per-frame RMS fallback, used only if the
                                 # detector can't be loaded
 
@@ -1024,14 +1024,25 @@ VAD_MODEL_FILE = os.path.join(_resource_dir(), "assets", "ggml-silero-v6.2.0.bin
 VAD_FRAME = 512  # samples per probability (32 ms)
 
 
-class _VadContextParams(ctypes.Structure):  # struct whisper_vad_context_params
+class _VadContextParams(ctypes.Structure):
+    """struct whisper_vad_context_params in whisper.h, passed by value. Nothing
+    checks that it matches the library, so compare it on every pywhispercpp
+    upgrade (requirements.txt pins the version for this reason)."""
     _fields_ = [("n_threads", ctypes.c_int), ("use_gpu", ctypes.c_bool),
                 ("gpu_device", ctypes.c_int)]
+
+
+# Module-level because whisper.cpp keeps the pointer for the life of the
+# process: owned by a SpeechDetector that failed to load, it would be freed and
+# the next whisper call would crash.
+_SILENT_LOG = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)(lambda *_: None)
 
 
 class SpeechDetector:
     def __init__(self, model_path: str) -> None:
         import _pywhispercpp
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(model_path)
         floats = ctypes.POINTER(ctypes.c_float)
         # Resolves the symbols in the libwhisper this extension is linked to,
         # wherever the wheel or the .app bundle put it.
@@ -1046,12 +1057,8 @@ class SpeechDetector:
             fn.restype, fn.argtypes = res, args
         # whisper.cpp logs two lines per call; the worker process that writes
         # whisper.log has its own copy of the library and is not affected.
-        self._log_cb = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)(
-            lambda *_: None)
-        lib.whisper_log_set(self._log_cb, None)
+        lib.whisper_log_set(_SILENT_LOG, None)
         self._lib, self._floats, self._lock = lib, floats, threading.Lock()
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(model_path)
         self._ctx = lib.whisper_vad_init_from_file_with_params(
             os.fsencode(model_path), _VadContextParams(1, False, 0))
         if not self._ctx:
@@ -1991,6 +1998,16 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
+def _align_sys_buf(incoming: int) -> None:
+    """A capture that (re)connects starts later than the mic. Fill the gap with
+    silence, so its audio lines up with the mic in the mix and the missing
+    stretch isn't read as the remote side having stopped talking. Caller holds
+    _buf_lock."""
+    gap = sum(map(len, _mic_buf)) - sum(map(len, _sys_buf)) - incoming
+    if gap > SAMPLE_RATE // 5:  # smaller is callback timing, not a late start
+        _sys_buf.append(np.zeros(gap, np.float32))
+
+
 def _read_sys_stdout(proc):
     """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
     until EOF (proc died / was killed), we stop recording, OR we enter pause.
@@ -2021,6 +2038,8 @@ def _read_sys_stdout(proc):
             continue
         samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
         with _buf_lock:
+            if tick == 0:
+                _align_sys_buf(len(samples))
             _sys_buf.append(samples)
         tick += 1
         if tick % 2 == 0:
@@ -2468,6 +2487,10 @@ def _drop_hallucinations(text: str, language: str) -> str:
     if all(_normalize_en(s) in drop_set for s in sents):
         return ""
 
+    # Subtitle credit ("字幕by索兰娅"): any name can follow, so match the start.
+    if re.match(r'字幕\s*by', text, re.IGNORECASE):
+        return ""
+
     # (B) Chinese/Japanese boilerplate — match the normalized WHOLE text (these
     # are punctuation-free run-ons). Drop only when the boilerplate dominates the
     # chunk (>= coverage), so a passing mention of 字幕/訂閱 in a real sentence
@@ -2645,6 +2668,15 @@ def _queue_chunk(mixed: np.ndarray, reason: str, drop_label: str, started: float
         _set_status("⚠ 轉錄跟不上速度，跳過一段")
 
 
+def _drop_front(buf: list[np.ndarray], n: int) -> None:
+    """Remove the first *n* samples of a list of blocks. Caller holds _buf_lock."""
+    while n > 0 and buf:
+        if len(buf[0]) > n:
+            buf[0] = buf[0][n:]
+            return
+        n -= len(buf.pop(0))
+
+
 def _chunk_worker(api_key: str):
     """Silence-aware chunk loop (approach inspired by lazy-take-notes).
 
@@ -2671,52 +2703,54 @@ def _chunk_worker(api_key: str):
             continue
         last_pause_state = False
 
-        mixed = None
+        # Only the snapshot and the removal at the end hold _buf_lock. The mic
+        # callback needs it every 100 ms, and speech detection on a full chunk
+        # takes about that long. Safe because during a session the callbacks
+        # only append and only this thread removes: the snapshot stays the
+        # front of the buffers.
         with _buf_lock:
-            sys_len = sum(len(x) for x in _sys_buf)
-            mic_len = sum(len(x) for x in _mic_buf)
-            # The longer stream: when system audio stops for good it can leave a
-            # short remainder behind, and going by that alone would hold back
-            # everything the mic records until /stop.
-            buf_len = max(sys_len, mic_len)
+            sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
+        now = time.time()
+        # The longer stream: when system audio stops for good it can leave a
+        # short remainder behind, and going by that alone would hold back
+        # everything the mic records until /stop.
+        buf_len = max(sum(map(len, sys_blocks)), sum(map(len, mic_blocks)))
+        trigger, reason = _should_trigger(buf_len)
+        if not trigger:
+            continue
 
-            trigger, reason = _should_trigger(buf_len)
-            if not trigger:
-                continue
+        sa = np.concatenate(sys_blocks) if sys_blocks else np.array([], np.float32)
+        ma = np.concatenate(mic_blocks) if mic_blocks else np.array([], np.float32)
+        if reason == "pause-check" and not pause.check(sa, ma):
+            continue
+        pause.reset()
+        started = now - buf_len / SAMPLE_RATE
 
-            sa = np.concatenate(_sys_buf) if _sys_buf else np.array([], np.float32)
-            ma = np.concatenate(_mic_buf) if _mic_buf else np.array([], np.float32)
-
-            if reason == "pause-check" and not pause.check(sa, ma):
-                continue
-            pause.reset()
-            started = time.time() - buf_len / SAMPLE_RATE
-
-            # We're emitting a chunk — build the mix once, advancing the EMA gains
-            # exactly once per emitted chunk (not per poll).
-            mixed = _mix_buffers(sa, ma)
-
-            if reason == "pause-check":
-                # Sentence ended — clear everything. A stale-speech tail would
-                # prime a phantom silent chunk and Whisper would hallucinate.
-                _sys_buf.clear()
-                _mic_buf.clear()
-                reason = "pause"
-            else:  # 'cap' — continuous speech hit the hard cap.
-                cut = _best_cut_index(mixed)
-                if cut is not None:
-                    # Cut at an inter-word gap and carry the remainder forward
-                    # (no overlap → no seam echo → no dedup needed downstream).
-                    mixed = mixed[:cut]
-                    _sys_buf[:] = [sa[cut:]] if len(sa) > cut else []
-                    _mic_buf[:] = [ma[cut:]] if len(ma) > cut else []
-                    reason = "cap-clean"
-                else:
-                    # No good gap — keep a 1s overlap tail for context; the seam
-                    # echo is stripped downstream by _dedup_boundary (from_cap).
-                    _sys_buf[:] = [sa[-overlap_samples:]] if len(sa) > overlap_samples else []
-                    _mic_buf[:] = [ma[-overlap_samples:]] if len(ma) > overlap_samples else []
-                    reason = "cap"
+        # We're emitting a chunk — build the mix once, advancing the EMA gains
+        # exactly once per emitted chunk (not per poll).
+        mixed = _mix_buffers(sa, ma)
+        if reason == "pause-check":
+            # Sentence ended — take everything. A stale-speech tail would
+            # prime a phantom silent chunk and Whisper would hallucinate.
+            used_sys, used_mic = len(sa), len(ma)
+            reason = "pause"
+        else:  # 'cap' — continuous speech hit the hard cap.
+            cut = _best_cut_index(mixed)
+            if cut is not None:
+                # Cut at an inter-word gap and carry the remainder forward
+                # (no overlap → no seam echo → no dedup needed downstream).
+                mixed = mixed[:cut]
+                used_sys, used_mic = min(cut, len(sa)), min(cut, len(ma))
+                reason = "cap-clean"
+            else:
+                # No good gap — keep a 1s overlap tail for context; the seam
+                # echo is stripped downstream by _dedup_boundary (from_cap).
+                used_sys, used_mic = (n - overlap_samples if n > overlap_samples else n
+                                      for n in (len(sa), len(ma)))
+                reason = "cap"
+        with _buf_lock:
+            _drop_front(_sys_buf, used_sys)
+            _drop_front(_mic_buf, used_mic)
 
         _queue_chunk(mixed, reason, "chunk", started)
         _broadcast("queue", _transcribe_queue.qsize())

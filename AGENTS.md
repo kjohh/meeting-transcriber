@@ -75,7 +75,7 @@ ScreenCaptureKit 是 macOS 13+ 原生 API，不需安裝虛擬音訊裝置。Swi
 - buffer 長度看麥克風與系統音**較長的那個**：系統音中途斷掉會留一小段殘留，只看它的話，麥克風錄到的要到 `/stop` 才會送出去
 - **`OVERLAP = 1.0`** — 僅「hard-cap」trigger 保留 overlap tail；silence-trigger 句子已結束，不保留（避免 stale audio 拖到下一輪觸發鬼影 chunk）。保留的 1s overlap 會被轉錄兩次，由 `_dedup_boundary` 在 append 前砍掉接縫重複（見下）
 
-**`_chunk_worker` 把 snapshot + decision + consume 包在同一個 `_buf_lock` block 內** — 否則 `/pause` 觸發的 flush thread 跟 chunker 會 race 出 double transcribe。
+**`_chunk_worker` 只在拿 snapshot 與移除已用掉的 sample 時持有 `_buf_lock`** — 麥克風 callback 每 100ms 要拿一次這把鎖，語音偵測掃完整段也要約 100ms，包在鎖裡可能掉音。能分兩次上鎖，是因為錄音中只有這個 thread 會從 buffer 移除東西（callback 只 append，`/pause` 的 flush 也由它做）；不要另開 thread 清 buffer。
 
 ### 為什麼有 `_BILINGUAL_PROMPT` 跟 prompt chain
 
@@ -107,7 +107,7 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - `_transcribe` 開頭：人聲不到 `MIN_ACTIVE_SPEECH`（0.1s）就不送 Whisper。Whisper 對沒人聲的音訊會亂編，Breeze 甚至會把 prompt 原文吐出來。
 - `_stream_gain`：有人聲的那一路才拉音量。
 
-實作用 pywhispercpp 內附的 libwhisper（`whisper_vad_*`），不加新套件。pywhispercpp 自己的 VAD binding 回傳型別沒註冊、不能用，所以走 ctypes。送進偵測前先把音量拉到 `VAD_TARGET_RMS`。模型載入失敗才退回音量判斷（`SILENCE_THRESHOLD`）。
+實作用 pywhispercpp 內附的 libwhisper（`whisper_vad_*`），不加新套件。pywhispercpp 自己的 VAD binding 回傳型別沒註冊、不能用，所以走 ctypes。送進偵測前先把音量拉到 `VAD_TARGET_RMS`。ctypes 的 struct 是手寫的，所以 `requirements.txt` 把 pywhispercpp 版本固定住，升級時要對照 `whisper.h`。模型載入失敗才退回音量判斷（`SILENCE_THRESHOLD`）。
 
 ### 逐字稿的時間戳
 
