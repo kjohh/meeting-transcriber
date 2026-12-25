@@ -1998,14 +1998,19 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
+_sys_aligns = 0  # times _align_sys_buf padded; see _chunk_worker
+
+
 def _align_sys_buf(incoming: int) -> None:
     """A capture that (re)connects starts later than the mic. Fill the gap with
     silence, so its audio lines up with the mic in the mix and the missing
     stretch isn't read as the remote side having stopped talking. Caller holds
     _buf_lock."""
+    global _sys_aligns
     gap = sum(map(len, _mic_buf)) - sum(map(len, _sys_buf)) - incoming
     if gap > SAMPLE_RATE // 5:  # smaller is callback timing, not a late start
         _sys_buf.append(np.zeros(gap, np.float32))
+        _sys_aligns += 1
 
 
 def _read_sys_stdout(proc):
@@ -2487,8 +2492,9 @@ def _drop_hallucinations(text: str, language: str) -> str:
     if all(_normalize_en(s) in drop_set for s in sents):
         return ""
 
-    # Subtitle credit ("字幕by索兰娅"): any name can follow, so match the start.
-    if re.match(r'字幕\s*by', text, re.IGNORECASE):
+    # Subtitle credit ("字幕by索兰娅"): any name can follow. Only when that is the
+    # whole text, so speech after it, or about subtitles, is kept.
+    if re.fullmatch(r'字幕\s*by\s*\S{1,6}', text, re.IGNORECASE):
         return ""
 
     # (B) Chinese/Japanese boilerplate — match the normalized WHOLE text (these
@@ -2710,6 +2716,7 @@ def _chunk_worker(api_key: str):
         # front of the buffers.
         with _buf_lock:
             sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
+            aligns = _sys_aligns
         now = time.time()
         # The longer stream: when system audio stops for good it can leave a
         # short remainder behind, and going by that alone would hold back
@@ -2749,6 +2756,10 @@ def _chunk_worker(api_key: str):
                                       for n in (len(sa), len(ma)))
                 reason = "cap"
         with _buf_lock:
+            if _sys_aligns != aligns:
+                # System audio reconnected since the snapshot and was padded up
+                # to the mic, including the part removed here.
+                used_sys = used_mic
             _drop_front(_sys_buf, used_sys)
             _drop_front(_mic_buf, used_mic)
 

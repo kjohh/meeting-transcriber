@@ -183,6 +183,35 @@ class ChunkWorker(unittest.TestCase):
         self.assertGreaterEqual(sum(r == "cap-clean" for _, r in got), 2)
         np.testing.assert_array_equal(np.concatenate([m for m, _ in got]), audio)
 
+    def test_reconnect_while_a_chunk_is_being_mixed(self):
+        """System audio stalled at 1 s comes back between the snapshot and the
+        removal: both buffers must be left with the same amount."""
+        real_mix = A._mix_buffers
+        for name, mic in (("pause", np.concatenate([NONSTOP[: 4 * SR], silence(2)])),
+                          ("cap", np.resize(NONSTOP, 26 * SR))):
+            left = []
+
+            def mix(sa, ma):
+                with A._buf_lock:
+                    A._mic_buf.append(silence(0.1))
+                    A._align_sys_buf(SR // 10)
+                    A._sys_buf.append(silence(0.1))
+                return real_mix(sa, ma)
+
+            def queued(*_):
+                left.extend(sum(map(len, b)) for b in (A._sys_buf, A._mic_buf))
+                A._recording = False
+
+            with self.subTest(name), mock.patch.object(A, "_queue_chunk", queued), \
+                    mock.patch.object(A, "_mix_buffers", mix), \
+                    mock.patch.object(A, "_flush_pending_audio", lambda: None), \
+                    mock.patch.object(A, "_sys_buf", [silence(1)]), \
+                    mock.patch.object(A, "_mic_buf", [mic]), \
+                    mock.patch.object(A, "_recording", True), \
+                    mock.patch.object(A, "_paused", False):
+                A._chunk_worker("")
+                self.assertEqual(left[0], left[1])
+
     def test_late_system_audio_is_lined_up_with_the_mic(self):
         with mock.patch.object(A, "_sys_buf", []), \
                 mock.patch.object(A, "_mic_buf", [silence(2)]):
