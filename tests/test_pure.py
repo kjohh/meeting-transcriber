@@ -105,20 +105,6 @@ class DedupBoundary(unittest.TestCase):
         self.assertEqual(A._dedup_boundary(s, from_cap=True), s)
 
 
-class PauseBoundary(unittest.TestCase):
-    def test_speech_then_silence_is_boundary(self):
-        self.assertTrue(A._is_pause_boundary(np.concatenate([tone(3), silence(2)])))
-
-    def test_continuous_speech_is_not(self):
-        self.assertFalse(A._is_pause_boundary(tone(5)))
-
-    def test_silence_only_is_not(self):
-        self.assertFalse(A._is_pause_boundary(silence(5)))
-
-    def test_too_short_is_not(self):
-        self.assertFalse(A._is_pause_boundary(np.concatenate([tone(0.5), silence(1.6)])))
-
-
 class Formatting(unittest.TestCase):
     def test_dropped_tag_not_printed(self):
         self.assertEqual(A._format_line({"ts": "10:00:00", "text": "x", "tr": "", "tag": "dropped"}),

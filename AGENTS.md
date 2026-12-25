@@ -25,6 +25,7 @@ scripts/build-app.sh                       ← 完整 build：icon → py2app �
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
 scripts/release.sh                         ← 檢查 dmg 已公證 → 以固定檔名 gh release create 上傳
 assets/icon.png                            ← 1024×1024 source icon
+assets/ggml-silero-v6.2.0.bin              ← 語音偵測模型（Silero VAD，0.9 MB，MIT，直接進 git）
 .config.json                               ← API key + backend + onboarding flag（git-ignored，source mode 在 project root；bundle mode 在 ~/Library/Application Support/Meeting Transcriber/）
 .vocab.local                               ← 自訂詞彙（git-ignored，同上規則）
 .vocab.local.example                       ← 詞彙範本
@@ -69,9 +70,9 @@ ScreenCaptureKit 是 macOS 13+ 原生 API，不需安裝虛擬音訊裝置。Swi
 借用 [lazy-take-notes](https://github.com/CJHwong/lazy-take-notes) 的 VAD heuristic：
 
 - **`CHUNK_DURATION = 25.0`** — 滿 25s 強制切（避免長句無限累積）
-- **`PAUSE_DURATION = 1.5`** — 尾部連續 1.5s 靜音才認定句末
-- **`SILENCE_THRESHOLD = 0.005`** — 逐 frame voice-activity 閾值（低，讓輕聲講話的 frame 仍算 active）
-- **`MIN_SPEECH = 2.0`** — buffer 至少 2s 語音才考慮 silence-trigger
+- **`PAUSE_DURATION = 1.5`** — 前面有人講話、尾部連續 1.5s 沒有人聲才認定句末（`PauseDetector`，見「語音偵測」）
+- **`MIN_SPEECH = 2.0`** — buffer 至少 2s 才考慮 silence-trigger
+- buffer 長度看麥克風與系統音**較長的那個**：系統音中途斷掉會留一小段殘留，只看它的話，麥克風錄到的要到 `/stop` 才會送出去
 - **`OVERLAP = 1.0`** — 僅「hard-cap」trigger 保留 overlap tail；silence-trigger 句子已結束，不保留（避免 stale audio 拖到下一輪觸發鬼影 chunk）。保留的 1s overlap 會被轉錄兩次，由 `_dedup_boundary` 在 append 前砍掉接縫重複（見下）
 
 **`_chunk_worker` 把 snapshot + decision + consume 包在同一個 `_buf_lock` block 內** — 否則 `/pause` 觸發的 flush thread 跟 chunker 會 race 出 double transcribe。
@@ -98,9 +99,23 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - **`language="en"`**：出現 CJK / 假名（`_CJK_KANA_PUNCT_RE`）= Whisper drift / 幻覺（強制英文不該有中文）。strip 掉那些字,留下真英文,整段都是 CJK 就丟。**這同時讓 prompt chain 保持乾淨,是斷「一個靜音幻覺 chunk 把整場後半雪球成中文亂碼」的關鍵**（長 session 經典失敗模式）。
 - **`auto`**：兩邊都不動（使用者沒宣告語言,中英夾雜可能是真的）。
 
-### Voice activity ratio gate
+### 語音偵測（Silero VAD）
 
-`_transcribe` 開頭有兩層 silence gate：(1) 整體 RMS < `TRANSCRIBE_MIN_RMS`（0.012）跳過；(2) 100ms frames 的 active 比例 < `VOICE_ACTIVITY_RATIO`（0.15，即 15%）跳過。第二層特別重要——silence-aware chunker 偶爾會被「1s 真語音 + 4s 靜音」騙過 RMS check，frame-level 抓得到。
+「有沒有人在講話」一律問 Silero VAD（`_speech_frames`），**不看音量**。舊的 RMS 門檻會把 -38 dBFS 以下的講話整段丟掉，也會把偏小聲的連續講話當成停頓、切成 3.5–5 秒的碎片。用在三個地方：
+
+- `PauseDetector`：兩路音訊分開看，每 0.3s 只掃新進來的音訊，成本不隨 buffer 變長。
+- `_transcribe` 開頭：人聲不到 `MIN_ACTIVE_SPEECH`（0.1s）就不送 Whisper。Whisper 對沒人聲的音訊會亂編，Breeze 甚至會把 prompt 原文吐出來。
+- `_stream_gain`：有人聲的那一路才拉音量。
+
+實作用 pywhispercpp 內附的 libwhisper（`whisper_vad_*`），不加新套件。pywhispercpp 自己的 VAD binding 回傳型別沒註冊、不能用，所以走 ctypes。送進偵測前先把音量拉到 `VAD_TARGET_RMS`。模型載入失敗才退回音量判斷（`SILENCE_THRESHOLD`）。
+
+### 逐字稿的時間戳
+
+每段記的是「人開始講話」的時間：chunk 第一個 sample 的時間 + 第一個有人聲的 frame。不要用轉錄當下的 `now()`，那會晚一整段（最多 25 秒）再加上排隊時間。
+
+### pywhispercpp 的參數會留到下一次呼叫
+
+`Model.transcribe()` 的參數會一直留著，而 `language` 預設是 `en`。所以 `_pool_transcribe` 每次都要明確傳 `language`（自動偵測傳 `"auto"`）跟 `initial_prompt`（沒有就傳空字串），漏傳會變成固定英文或沿用上一場的設定。
 
 ### EN→ZH 即時翻譯（opt-in）
 
@@ -182,7 +197,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### Whisper hallucination
 
-Mitigations 已寫進 code：silence trigger 不保留 overlap、voice activity gate（ratio + 絕對語音時長 `MIN_ACTIVE_SPEECH` 下限，短插話不被誤丟）、repetition trim + loop 偵測 + 隔離 prompt chain、cross-chunk `_dedup_boundary`、zh-lock 只丟 stock-filler 英文。殘留 case：環境噪音穩定大（持續打字 / 風扇）可能讓 silence 偵測失靈 → buffer 一直長到 25s hard cap。對 personal 用沒影響。
+Mitigations 已寫進 code：silence trigger 不保留 overlap、Silero VAD gate（沒有人聲就不送）、repetition trim + loop 偵測 + 隔離 prompt chain、cross-chunk `_dedup_boundary`、zh-lock 只丟 stock-filler 英文。
 
 ### macOS 螢幕錄製授權
 
