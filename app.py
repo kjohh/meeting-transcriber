@@ -1518,7 +1518,10 @@ def apply_vocab_corrections(text: str) -> str:
         return text
     for wrong, right in load_vocab_corrections():
         if re.search(r'[A-Za-z]', wrong):
-            text = re.sub(re.escape(wrong), right, text, flags=re.IGNORECASE)
+            # Whole words: "side=>site" must leave "inside" alone.
+            start = r"(?<![A-Za-z])" if re.match(r"[A-Za-z]", wrong) else ""
+            end = r"(?![A-Za-z])" if re.search(r"[A-Za-z]$", wrong) else ""
+            text = re.sub(start + re.escape(wrong) + end, lambda _: right, text, flags=re.IGNORECASE)
         else:
             text = text.replace(wrong, right)
     return text
@@ -1836,8 +1839,9 @@ def route_start():
     if not os.path.exists(BINARY):
         return jsonify({"ok": False, "error": "找不到音訊擷取元件，請重新安裝 App。"})
 
-    last = _session
-    if last and not _recording and (last.meeting["language"], last.meeting["backend"]) != (language, backend):
+    with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
+        last = _session if not _recording else None
+    if last and (last.meeting["language"], last.meeting["backend"]) != (language, backend):
         # Its last chunks need the old language and model: let them finish
         # before both change. With the same settings there is no need to wait.
         last.wait_drained()

@@ -221,6 +221,13 @@ class Export(AppCase):
         self.assertEqual((hit["meeting"]["id"], hit["lines"], hit["snippet"]), (mid, [0], "你好"))
 
 
+class Corrections(AppCase):
+    def test_latin_words_are_replaced_whole(self):
+        A.save_vocab("side=>site\nC++=>Cpp\n訂未=>訂位\nopen a i=>OpenAI\n")
+        self.assertEqual(A.apply_vocab_corrections("Side by side, inside 的side頁 and C++, 訂未頁 by open a I."),
+                         "site by site, inside 的site頁 and Cpp, 訂位頁 by OpenAI.")
+
+
 class Words(unittest.TestCase):
     """The interface says the same things in both languages."""
 

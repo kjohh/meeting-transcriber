@@ -66,17 +66,23 @@ function ending(text, room, bold) {
   return '…' + text.slice(cut >= 0 && cut < (text.length - i) / 3 ? i + cut + 1 : i);
 }
 function say(who, text, tr) {
-  const box = $('one'), d = document.createElement('div'), room = box.clientWidth - (who ? 60 : 4);
+  const box = $('one'), d = document.createElement('div'), room = box.clientWidth - (who ? 66 : 4);
   box.querySelectorAll('div:not(.out):not(.cap)').forEach(e => { e.classList.add('out'); setTimeout(() => e.remove(), 500); });
   d.className = 'pre';
   if (who) { const w = document.createElement('span'); w.className = 'who' + (who === 'mic' ? ' me' : ''); w.textContent = tx(who === 'mic' ? 'me' : 'them'); d.append(w); }
   const cap = document.createElement('div');
   cap.className = 'cap';
-  [text, tr].filter(Boolean).forEach((s, i) => { const e = document.createElement('span'); e.textContent = ending(s, room, i); cap.append(e); });
+  [text, tr].filter(Boolean).forEach((s, i) => { const e = document.createElement('span'); e.full = s; e.textContent = ending(s, room, i); cap.append(e); });
   d.append(cap);
   box.append(d);
   d.offsetWidth;                          // start the transition from .pre
   d.classList.remove('pre');
+  fit();
+}
+/* The buttons take room from the text while they are out. */
+function refit() {
+  const who = document.querySelector('.one>div:not(.out) .who');
+  document.querySelectorAll('.one>div:not(.out) .cap span').forEach((e, i) => { e.textContent = ending(e.full, $('one').clientWidth - (who ? who.offsetWidth + 14 : 4), i); });
   fit();
 }
 function speak() {
@@ -123,7 +129,7 @@ es.onmessage = ({data}) => {
 /* ── called by strip.py ── */
 function appear() { visible = true; root.add('on'); haze.grow = 0; haze.tgrow = 1; haze.a = haze.b = $('fl').offsetWidth / 2; speak(); requestAnimationFrame(tick); }
 function vanish() { root.remove('on', 'hover'); haze.tgrow = 0; setTimeout(() => { if (!root.contains('on')) visible = false; }, 650); }
-function hover(on) { root.toggle('hover', on); setTimeout(fit, 20); }
+function hover(on) { root.toggle('hover', on); setTimeout(fit, 20); setTimeout(refit, 480); }
 function dropped() { if (root.contains('drag')) { root.remove('drag'); tell('drop'); } }
 Object.assign(window, {appear, vanish, hover, dropped});
 
@@ -152,7 +158,7 @@ function tick(ms) {
   haze.tall += (haze.ttall - haze.tall) * k;
   haze.grow += (haze.tgrow - haze.grow) * Math.min(1, dt * 5);
   const x = $('fl').offsetLeft - $('fl').offsetWidth / 2;
-  wave.draw({t, scale: .75, bands: voice.bands, who: voice.who, grow: haze.grow, tall: haze.tall, seg: [haze.a + x, haze.b + x]});
+  wave.draw({t, scale: .75, bands: voice.bands.map(v => v * .72), who: voice.who, grow: haze.grow, tall: haze.tall, seg: [haze.a + x, haze.b + x]});
   document.querySelector('.dot').style.transform = `scale(${(1 + voice.level * .75).toFixed(3)})`;
 }
 if (new URLSearchParams(location.search).has('demo')) appear();
