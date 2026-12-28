@@ -95,11 +95,15 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 
 ### 系統音：Core Audio process tap（macOS 14.4+）
 
-原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:`。預設輸出裝置換掉（接耳機、藍牙斷線）時 helper 以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。
+原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:` / `NOTE:`（寫進 app.log）。
+
+**aggregate device 的時鐘不能綁正在用的耳機。** AirPods 同時當麥克風和輸出時，綁在它上面的擷取約 2 秒就斷，重開又斷：2026-12 有一場 57 分鐘的會議斷了 814 次，對方的聲音少一半（最可能是每次開始擷取都讓系統重新發布耳機裝置，這點是推論，沒有直接看到）。所以時鐘固定用內建喇叭（tap 錄的是所有程式的輸出，跟時鐘是誰無關），輸出裝置怎麼換都不用重開。有程式在放音卻錄到全零時，helper 依序換 `tap-only`、`output`（預設輸出裝置）；錄到過聲音的時鐘就固定用。3 秒沒有 callback 或取樣率變了就在程序內重建，空窗補靜音，跟麥克風對齊。取樣率要讀 aggregate 的，不能只信 `kAudioTapPropertyFormat`。app.log 會寫用了哪個時鐘、實際取樣率、有聲音的比例、輸出入裝置的變化（只寫類型和編號，不寫名稱和 UID）。
+
+只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。
 
 - 權限查詢走 TCC SPI（同 insidegui/AudioCap 做法），在 helper 內：`--preflight` 不跳視窗、`--request` 跳系統對話框。TCC 把 helper 歸屬到 responsible process（.app），所以從 terminal 直接跑 helper 會以 terminal 的身分查，測試要用 .app。
-- 沒權限時 tap 不報錯，只是沒資料（aggregate device 不會 running），所以 `/start` 先 preflight，denied 就直接顯示警示。
-- `stop()` 不能在 IO queue 上呼叫（`AudioDeviceStop` 會等 IOProc → deadlock），listener 用獨立 queue。
+- 沒權限時 tap 不報錯，只會給全零的聲音，所以 `/start` 先 preflight，denied 就直接顯示警示。
+- `stop()` 不能在 IO queue 上呼叫（`AudioDeviceStop` 會等 IOProc → deadlock），開關裝置都在 `control` queue。
 
 ### 本機轉錄子程序
 

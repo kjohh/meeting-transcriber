@@ -2736,7 +2736,7 @@ def _sys_steady(proc):
 
 def _watch_sys_stderr(proc, ready: threading.Event, said: list):
     """Watch *proc*'s stderr; what it said about itself goes into *said*, for
-    the log. READY → flag success + recording status. ERROR
+    the log. NOTE → the log, right away. READY → flag success + recording status. ERROR
     (ScreenCaptureKit's didStopWithError, or a start failure) → kill the proc
     so the stdout reader unblocks and the supervisor can reconnect (the Swift
     side leaves the process alive but the stream dead after didStopWithError)."""
@@ -2760,6 +2760,9 @@ def _watch_sys_stderr(proc, ready: threading.Event, said: list):
                 t.start()
             else:
                 _broadcast("sys_audio", {"ok": True})
+            continue
+        if line.startswith("NOTE:"):
+            log.info("system audio: %s", line[5:300])
             continue
         said.append(line[:300])
         if line.startswith("ERROR"):

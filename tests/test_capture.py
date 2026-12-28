@@ -17,7 +17,7 @@ n = len(os.listdir("{runs}")); open("{runs}/%d" % n, "w").close()
 lives = {lives}
 life = lives[min(n, len(lives) - 1)]
 if life is None: sys.stderr.write("ERROR:no tap\\n"); sys.exit(1)
-sys.stderr.write("READY\\n"); sys.stderr.flush()
+sys.stderr.write("NOTE:clock=x\\nREADY\\n"); sys.stderr.flush()
 began, sent = time.time(), 0
 while time.time() - began < life:
     while sent < (time.time() - began) * 10:    # sleep() alone runs late on a busy Mac
@@ -63,6 +63,7 @@ class Capture(AppCase):
         self.assertEqual(self.said(), [(True, None), (True, None)])
         self.assertRegex(log, r"capture ended after 1\.\d s, started=True exit=\S+ "
                               r"ERROR:output device changed \(5 a -> 7 b\)")
+        self.assertEqual(log.count("system audio: clock=x"), 2)     # its notes, each on a line of its own
 
     def test_breaking_off_again_and_again_is_said_once_and_so_is_the_end_of_it(self):
         self.run_helper(8, 1.1, 1.1, 1.1, 1.1, 60, SYS_STEADY=1.8)
