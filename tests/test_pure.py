@@ -59,6 +59,33 @@ class LoopDetection(unittest.TestCase):
         self.assertFalse(A._is_repetition_loop("好,好,嗯"))
 
 
+    def test_what_people_say_is_not_a_loop(self):
+        for s in ("那我想一下...再跟你說", "嗯... 好, 那就下週", "對對對, 就是這樣", "好好好好, 我知道了",
+                  "大概要 1000 元, 或是 20000", "可以可以可以", "thank you, thank you, thank you.",
+                  "等一下... 等一下... 好了"):
+            self.assertFalse(A._has_runaway_repeat(s), s)
+            self.assertFalse(A._is_repetition_loop(A._collapse_runs(s)), s)
+
+    def test_decoder_loops_still_count(self):
+        for s in ("我們可以了解它的用途" * 3, "好的" * 8, "you know what " * 4, "對" * 12):
+            self.assertTrue(A._has_runaway_repeat(s), s)
+
+    def test_dots_stay_as_they_are(self):
+        s = "那我想一下... 再跟你說, 1000 元"
+        self.assertEqual(A._trim_repetition(A._collapse_runs(s)), s)
+
+
+class Traditional(unittest.TestCase):
+    def test_simplified_phrases_are_converted(self):
+        self.assertEqual(A._to_traditional("我看你 这就是我们说的头发"), "我看你 這就是我們說的頭髮")
+        self.assertEqual(A._to_traditional("启动为什么着急"), "啟動為什麼著急")
+
+    def test_everything_else_is_left_alone(self):
+        for s in ("皇后在公里數裡面, 台北只有一間", "吃里扒外 乾杯 干涉 發現", "Let us review 這個 feature",
+                  "会議は三時からです", ""):
+            self.assertEqual(A._to_traditional(s), s)
+
+
 class DropHallucinations(unittest.TestCase):
     def test_nonspeech_markers_removed(self):
         self.assertEqual(A._drop_hallucinations("[Music]", "zh"), "")
@@ -66,11 +93,22 @@ class DropHallucinations(unittest.TestCase):
     def test_zh_lock_drops_stock_english_filler(self):
         self.assertEqual(A._drop_hallucinations("Thank you.", "zh"), "")
 
+    def test_chinese_sentence_with_an_english_filler_kept(self):
+        for s in ("我覺得這樣就 OK。", "OK 好。", "那天我有跟他說 thank you。"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
     def test_subtitle_credit_dropped_but_not_a_mention(self):
         self.assertEqual(A._drop_hallucinations("字幕by索兰娅", "zh"), "")
         for s in ("影片的字幕 by 誰負責要先確認",
                   "字幕 by 誰負責要先確認，因為下週就要上線了",
                   "字幕by索兰娅 好那我們開始今天的會議，先看上週的進度。"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
+    def test_subtitle_volunteer_dropped_but_not_a_mention(self):
+        for s in ("中文字幕志愿者 王小明", "字幕志願者：陳大文", "我會議中文字幕。", "會議中文字幕"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), "", s)
+        for s in ("中文字幕。", "會議中文字幕要誰來做？", "我們要找字幕志願者來幫忙嗎？", "影片要加中文字幕",
+                  "這場會議中文字幕要開著"):
             self.assertEqual(A._drop_hallucinations(s, "zh"), s)
 
     def test_zh_lock_keeps_real_english_sentence(self):

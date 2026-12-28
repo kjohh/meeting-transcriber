@@ -3009,7 +3009,8 @@ _SENT_SPLIT_RE = re.compile(r'(?<=[。\.!?！？])\s*')
 # usually comma-separated run-ons with no sentence-ending punctuation
 # ("…用途,…用途,…用途,"), so the sentence splitter saw them as ONE sentence and
 # the repetition guards missed them entirely. Used by the repetition detectors.
-_CLAUSE_SPLIT_RE = re.compile(r'(?<=[。\.!?！？,，、;；])\s*')
+# A run of marks ("...") ends one clause, not three empty ones.
+_CLAUSE_SPLIT_RE = re.compile(r'(?<=[。\.!?！？,，、;；])(?![。\.!?！？,，、;；])\s*')
 _CLAUSE_PUNCT = "。.!?！？,，、;；:：…「」\"' \t"
 
 
@@ -3069,8 +3070,9 @@ _EN_FILLER_PHRASES = frozenset({
 
 def _normalize_en(text: str) -> str:
     """Lowercase, strip to letters + single spaces — for matching against the
-    boilerplate set regardless of punctuation/casing."""
-    return re.sub(r'\s+', ' ', re.sub(r'[^a-z\s]', ' ', text.lower())).strip()
+    boilerplate set regardless of punctuation/casing. Chinese and Japanese stay:
+    without them "這樣就 OK" would read as a bare "ok" and be dropped."""
+    return re.sub(r'\s+', ' ', re.sub(r'[^a-z぀-ヿ一-鿿\s]', ' ', text.lower())).strip()
 
 
 # Chinese / Japanese "silence filler" hallucinations Whisper emits on quiet or
@@ -3091,6 +3093,12 @@ _ZH_HALLUCINATION = frozenset({
 # normalized text by at least this fraction — a meeting that merely mentions
 # "字幕" or "訂閱" in a longer sentence is kept.
 _ZH_HALLUCINATION_COVERAGE = 0.6
+# Subtitle credits ("字幕by索兰娅", "中文字幕志愿者 李宗盛"): any name can follow.
+# Only when that is the whole text, so speech after it, or about subtitles, is
+# kept. "會議中文字幕" is Whisper finishing our own prompt, not a credit.
+_SUBTITLE_CREDIT_RE = re.compile(
+    r'(?:中文|繁體中文|简体中文|簡體中文)?字幕\s*(?:by|志願者|志愿者)\s*[:：]?\s*\S{0,6}'
+    r'|[我本]?(?:會議|会议)中文字幕[。.]?', re.IGNORECASE)
 
 
 def _normalize_zh(text: str) -> str:
@@ -3173,9 +3181,7 @@ def _is_boilerplate(text: str) -> bool:
     if all(_normalize_en(s) in _EN_FILLER_PHRASES for s in sents):
         return True
 
-    # Subtitle credit ("字幕by索兰娅"): any name can follow. Only when that is the
-    # whole text, so speech after it, or about subtitles, is kept.
-    if re.fullmatch(r'字幕\s*by\s*\S{1,6}', text, re.IGNORECASE):
+    if _SUBTITLE_CREDIT_RE.fullmatch(text):
         return True
 
     # (B) Chinese/Japanese boilerplate — match the normalized WHOLE text (these
@@ -3271,10 +3277,13 @@ def _collapse_runs(text: str) -> str:
     sentence-level max_repeat=2 semantics). Latin units are rejoined with a
     space (so "you know you know you know" → "you know you know", not glued);
     CJK units join with no separator ("好的好的好的好的" → "好的好的"). A lone
-    repeated single digit/letter ("5 5 5") is left alone — too likely real."""
+    repeated single digit/letter ("5 5 5") is left alone — too likely real, and
+    so are punctuation marks ("...")."""
     def _repl(m):
         unit = m.group(1)
         bare = unit.strip()
+        if not re.search(r'\w', bare):
+            return m.group(0)
         if len(bare) <= 1 and re.match(r'[A-Za-z0-9]$', bare):
             return m.group(0)  # don't collapse "5 5 5" / "a a a"
         sep = ' ' if (re.search(r'[A-Za-z]', unit) and not _CJK_RE.search(unit)) else ''
@@ -3283,10 +3292,19 @@ def _collapse_runs(text: str) -> str:
 
 
 def _has_runaway_repeat(text: str) -> bool:
-    """True if *text* contains a unit repeated 3+ times in a row (the
-    punctuation-independent analogue of _is_repetition_loop). Used to suppress
-    prompt-chain propagation on a looped chunk."""
-    return bool(_RUN_REPEAT_RE.search(text))
+    """True if *text* contains a phrase repeated 3+ times in a row, or anything
+    shorter 6+ times (the punctuation-independent analogue of
+    _is_repetition_loop). Such a chunk gets one line, one speaker and no place
+    in the prompt chain, so what people really say must not count: "對對對",
+    "thank you, thank you, thank you", "1000", or a trailing "..."."""
+    for m in _RUN_REPEAT_RE.finditer(text):
+        unit = re.sub(r'\W|_', '', m.group(1))
+        if not unit or unit.isdigit():
+            continue
+        copies = len(re.sub(r'\W|_', '', m.group(0))) // len(unit)
+        if copies >= 6 or sum(2 if _CJK_RE.match(c) else 1 for c in unit) >= 10:
+            return True
+    return False
 
 
 def _dedup_boundary(text: str, from_cap: bool = True) -> str:
@@ -3638,11 +3656,37 @@ def _clock(epoch: float) -> str:
     return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
 
 
+_KANA_RE = re.compile(r'[぀-ヿ]')
+
+
+def _to_traditional(text: str) -> str:
+    """Whisper has one "Chinese" and now and then writes a phrase in simplified
+    characters. Only a phrase with a character that Traditional Chinese doesn't
+    have (not in Big5) is converted, by macOS, which knows words ("头发" → 頭髮,
+    "公里" stays). Japanese is left alone."""
+    def simplified(c: str) -> bool:
+        return '一' <= c <= '鿿' and not c.encode("cp950", "ignore")
+
+    if not any(map(simplified, text)) or _KANA_RE.search(text):
+        return text
+    try:
+        from Foundation import NSString
+        parts = re.split(r'([\s。.!?！？,，、;；]+)', text)
+        for i, part in enumerate(parts):
+            if any(map(simplified, part)):
+                now = NSString.stringWithString_(part).stringByApplyingTransform_reverse_("Hans-Hant", False)
+                parts[i] = str(now or part).replace("啓", "啟")
+        return "".join(parts)
+    except Exception:
+        log.exception("could not convert to traditional characters")
+        return text
+
+
 def _tidy(text: str, from_cap: bool = False) -> str:
-    """Clean-up of one line of live transcript: collapse punctuation-free
-    repetition loops first, then sentence-level trim, then boundary dedup (only
-    on a 'cap' seam), then invented speaker names and the user's corrections."""
-    text = _dedup_boundary(_trim_repetition(_collapse_runs(text)), from_cap=from_cap)
+    """Clean-up of one line of live transcript: traditional characters,
+    then punctuation-free repetition loops, sentence-level trim, boundary dedup
+    (only on a 'cap' seam), invented speaker names and the user's corrections."""
+    text = _dedup_boundary(_trim_repetition(_collapse_runs(_to_traditional(text))), from_cap=from_cap)
     return apply_vocab_corrections(_strip_display_labels(text)).strip()
 
 
@@ -3760,6 +3804,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
                     run.text = _NONSPEECH_MARK_RE.sub('', run.text)
                     if _language == "en":
                         run.text = _strip_cjk_drift(run.text)
+                runs = [run for run in runs if not _is_boilerplate(run.text.strip())]
             lines = []
             for i, run in enumerate(runs):
                 run.text = _tidy(run.text, from_cap=(reason == "cap" and i == 0))
@@ -4134,7 +4179,7 @@ def _file_lines(tr: Transcript, offset: float, language: str, api_key: str,
         text = seg.text.strip()
         if _is_loop_hallucination(text):
             continue
-        text = apply_vocab_corrections(_trim_repetition(_collapse_runs(text))).strip()
+        text = apply_vocab_corrections(_trim_repetition(_collapse_runs(_to_traditional(text)))).strip()
         if text:
             lines.append(meetings.make_line(text=text, start=round(offset + seg.start, 2),
                                             end=round(offset + seg.end, 2), source=seg.source))

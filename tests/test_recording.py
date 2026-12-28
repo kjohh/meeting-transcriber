@@ -236,6 +236,18 @@ class CleanUp(AppCase):
         self.assertEqual(self.run_chunk(*self.both("我們星期五上線。", "OK."), language="zh"),
                          ["我們星期五上線。", "OK."])
 
+    def test_hesitation_does_not_undo_the_split(self):
+        # "..." and "對對對" used to pass for a decoder loop: the whole chunk
+        # became one line with one speaker.
+        for a, b in (("那我想一下...", "你先說好了。"), ("你有幾個例子啊?", "對對對, 有十個。")):
+            got = self.run_chunk(*self.both(a, b), language="zh")
+            self.assertEqual(len(got), 2)
+            self.assertEqual([l["source"] for l in self.meeting["lines"][-2:]], ["mic", "sys"])
+
+    def test_boilerplate_between_real_lines(self):
+        self.assertEqual(self.run_chunk(*self.both("我們星期五上線。", "中文字幕志愿者 王小明"), language="zh"),
+                         ["我們星期五上線。"])
+
     def test_loops(self):
         loop = "we need to check the report, " * 6
         self.assertEqual(self.run_chunk((0, 11, loop)), [])
