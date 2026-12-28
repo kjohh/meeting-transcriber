@@ -159,7 +159,7 @@ final class SystemAudioTap {
         }, "create IOProc")
         try check(AudioDeviceStart(aggregateID, procID), "start aggregate device")
 
-        watchDefaultOutput(startedOn: outputID)
+        watchDefaultOutput(startedOn: outputID, uid: outputUID)
 
         if ProcessInfo.processInfo.environment["MT_TAP_DEBUG"] != nil {
             var runAddr = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
@@ -178,12 +178,14 @@ final class SystemAudioTap {
     ///
     /// Creating our private aggregate device itself fires this notification,
     /// so only act when the default device really is a different one.
-    private func watchDefaultOutput(startedOn original: AudioDeviceID) {
+    private func watchDefaultOutput(startedOn original: AudioDeviceID, uid: String) {
         var addr = address(kAudioHardwarePropertyDefaultSystemOutputDevice)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, listenerQueue) {
             [weak self] _, _ in
             guard let now = try? defaultSystemOutputDevice(), now != original else { return }
-            fputs("ERROR:output device changed (\(original) -> \(now))\n", stderr)
+            // The UIDs go to the app's log: without them a device that keeps
+            // changing cannot be told from one that was really unplugged.
+            fputs("ERROR:output device changed (\(original) \(uid) -> \(now) \((try? deviceUID(now)) ?? "?"))\n", stderr)
             self?.stop()
             exit(2)
         }

@@ -48,7 +48,7 @@ button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7
 {
 const $ = id => document.getElementById(id), root = document.body.classList;
 const tell = (kind, more) => window.webkit?.messageHandlers?.strip?.postMessage({kind, ...more});
-let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0, gap = '', open = false;
+let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0, deafTo = 'bSysS', gap = '', open = false;
 
 /* ── the haze follows the content: as wide as the text, wider with the buttons ── */
 const BASE = 110;
@@ -101,10 +101,10 @@ function speak() {
   $('fl').classList.toggle('duo', translate);
   if (wrapping) return say('', tx('wrap'));
   if (paused) return say('', tx('paused'));
-  if (deaf && Date.now() < deaf) return say('', tx('bSysS'));
+  if (deaf && Date.now() < deaf) return say('', tx(deafTo));
   if (gap) return say('', tx(gap));
   if (open) return say('', tx('recording'));
-  if (deaf && !last) return say('', tx('bSysS'));
+  if (deaf && !last) return say('', tx(deafTo));
   last ? say(last.source, last.text, translate && last.tr) : say('', tx('wait'));
 }
 
@@ -158,7 +158,7 @@ function state(d) {
 }
 
 /* The other side can't be heard. Said for a while, then only the dot tells. */
-function hears(on) { deaf = on ? 0 : Date.now() + 8000; root.toggle('deaf', !on); if (!on) setTimeout(() => visible && speak(), 8100); }
+function hears(on, why) { deafTo = why === 'unstable' ? 'bSysUS' : 'bSysS'; deaf = on ? 0 : Date.now() + 8000; root.toggle('deaf', !on); if (!on) setTimeout(() => visible && speak(), 8100); }
 
 /* A part that could not be transcribed, or was skipped, stays said until the
    next line that worked: the last caption would look like silence. */
@@ -179,7 +179,7 @@ es.onmessage = ({data}) => {
   else if (type === 'state') state(d);
   else if (type === 'level') voice.hear(d);
   else if (type === 'look') look(d);
-  else if (type === 'sys_audio') { hears(d.ok); if (visible) speak(); }
+  else if (type === 'sys_audio') { hears(d.ok, d.why); if (visible) speak(); }
   else if (type === 'translate') { translate = d; if (visible) speak(); }
   else if (type === 'transcript' && recording && d.live) heard(d);
 };

@@ -63,6 +63,12 @@ PORT = 0  # real port assigned at launch (bound to a free one; see __main__)
 # Consecutive failed system-audio (re)connects before we stop retrying and
 # fall back to mic-only for the rest of the session.
 MAX_SYS_RECONNECT = 5
+# A capture that starts fine but keeps breaking off. Every restart loses about
+# a second of the other side, so after this many drops in this many seconds
+# the user is told, again every SYS_REMIND seconds while it goes on, and the
+# all-clear waits until one capture has run for SYS_STEADY seconds.
+SYS_DROPS, SYS_DROP_WINDOW = 3, 30.0
+SYS_STEADY, SYS_REMIND = 15.0, 60.0
 
 # Groq chat model used for EN→ZH live translation. Swap if Groq retires it
 # (llama-3.3-70b-versatile was shut down 2026-08-16). gpt-oss is a reasoning
@@ -2716,24 +2722,47 @@ def _read_sys_stdout(proc):
         pass
 
 
-def _watch_sys_stderr(proc, ready: threading.Event):
-    """Watch *proc*'s stderr. READY → flag success + recording status. ERROR
+_sys_unstable = False  # the capture keeps breaking off; see SYS_DROPS
+
+
+def _sys_steady(proc):
+    """SYS_STEADY after a start: if that capture still runs, all is well again."""
+    global _sys_unstable
+    if _sys_unstable and _recording and proc is _swift_proc and proc.poll() is None:
+        _sys_unstable = False
+        log.info("system audio: steady again")
+        _broadcast("sys_audio", {"ok": True})
+
+
+def _watch_sys_stderr(proc, ready: threading.Event, said: list):
+    """Watch *proc*'s stderr; what it said about itself goes into *said*, for
+    the log. READY → flag success + recording status. ERROR
     (ScreenCaptureKit's didStopWithError, or a start failure) → kill the proc
     so the stdout reader unblocks and the supervisor can reconnect (the Swift
     side leaves the process alive but the stream dead after didStopWithError)."""
-    while proc.poll() is None:
+    while True:     # to the end: its last words come as it exits
         try:
-            line = proc.stderr.readline().decode(errors="replace").strip()
+            raw = proc.stderr.readline()
         except Exception:
             return
+        if not raw:
+            return
+        line = raw.decode(errors="replace").strip()
         if not line:
             continue
         if line == "READY":
             ready.set()
             _sys_ready.set()  # opens the mic-buffer gate (aligned start)
             _set_status("錄音中…")
-            _broadcast("sys_audio", {"ok": True})
-        elif line.startswith("ERROR"):
+            if _sys_unstable:
+                t = threading.Timer(SYS_STEADY, _sys_steady, args=(proc,))
+                t.daemon = True
+                t.start()
+            else:
+                _broadcast("sys_audio", {"ok": True})
+            continue
+        said.append(line[:300])
+        if line.startswith("ERROR"):
             try:
                 proc.terminate()
             except Exception:
@@ -2768,9 +2797,16 @@ def _sys_capture_supervisor():
     meeting was silently lost. Here we re-spawn the Swift binary and resume,
     with backoff, so a transient stop self-heals. A run that never reaches
     READY is treated as a hard failure (permission likely missing) and we give
-    up after MAX_SYS_RECONNECT tries rather than retry-storming."""
-    global _swift_proc
+    up after MAX_SYS_RECONNECT tries rather than retry-storming.
+
+    A capture that does start but breaks off every few seconds never gives up:
+    half of the other side is better than none. But the transcript turns to
+    nonsense (Whisper guesses at half sentences), so the user is told."""
+    global _swift_proc, _sys_unstable
     fails = 0  # consecutive (re)connects that never started capturing
+    drops: list[float] = []  # when captures that had started broke off
+    reminded = 0.0
+    _sys_unstable = False
     while _recording:
         # Paused: don't hold a capture process. ScreenCaptureKit + replayd
         # burn CPU for as long as the tap is open, so a "pause and walk away"
@@ -2789,13 +2825,15 @@ def _sys_capture_supervisor():
             _set_status("⚠ 無法錄製電腦的聲音，目前只錄麥克風。")
             return
         _swift_proc = proc
-        ready = threading.Event()
-        threading.Thread(target=_watch_sys_stderr, args=(proc, ready), daemon=True).start()
+        ready, said, began = threading.Event(), [], time.monotonic()
+        watcher = threading.Thread(target=_watch_sys_stderr, args=(proc, ready, said), daemon=True)
+        watcher.start()
 
         _read_sys_stdout(proc)  # blocks until the stream ends, we stop, or we pause
 
         if not _recording:
             return  # normal /stop teardown — /stop already terminated the proc
+        ended = proc.poll()  # None: still running, and we are the ones to end it
         _terminate_process(proc, "coreaudio_tap")
         _swift_proc = None
 
@@ -2804,6 +2842,11 @@ def _sys_capture_supervisor():
             # above idles until resume, then re-spawns. Don't touch `fails`.
             continue
 
+        now = time.monotonic()
+        watcher.join(timeout=0.5)
+        log.warning("system audio: capture ended after %.1f s, started=%s exit=%s %s",
+                    now - began, ready.is_set(), proc.returncode if ended is None else ended,
+                    " | ".join(said))
         fails = 0 if ready.is_set() else fails + 1
         if fails > MAX_SYS_RECONNECT:
             _sys_ready.set()  # give up on system audio → don't keep withholding mic
@@ -2812,11 +2855,21 @@ def _sys_capture_supervisor():
             _set_status("⚠ 錄不到電腦的聲音，目前只錄麥克風。")
             return
         # A transient stream stop self-heals on the next spawn (usually < 1s).
-        # Don't raise the red "擷取失敗" banner for that — it flashes and
-        # vanishes, which only alarms the user. Use the low-key status line;
-        # the banner is reserved for the genuine give-up case (fails > MAX).
+        # Don't raise the banner for that: it flashes and vanishes, which only
+        # alarms the user. Use the low-key status line; the banner is for
+        # giving up (above) and for a capture that keeps breaking off.
         _set_status("電腦音訊短暫中斷，重新連線中…")
-        time.sleep(min(2 ** fails, 8) if fails else 1)
+        if fails:
+            time.sleep(min(2 ** fails, 8))
+            continue
+        drops = [t for t in drops if now - t < SYS_DROP_WINDOW] + [now]
+        if len(drops) >= SYS_DROPS and (not _sys_unstable or now - reminded >= SYS_REMIND):
+            _sys_unstable, reminded = True, now
+            _broadcast("sys_audio", {"ok": False, "why": "unstable", "msg": "system audio keeps stopping"})
+        # At once: every moment here is lost speech. Only one that broke off
+        # right after starting gets a pause, not to spin.
+        if now - began < 1:
+            time.sleep(1)
 
 
 def _mic_test_cb(indata, frames, time_info, status):

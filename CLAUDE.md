@@ -38,6 +38,7 @@ tests/test_pure.py                         ← 純函式 unittest：python3.13 -
 tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
 tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
                                            ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
+tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、重連、一直斷時的警告（用假的 helper）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
@@ -94,7 +95,7 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 
 ### 系統音：Core Audio process tap（macOS 14.4+）
 
-原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:`。預設輸出裝置換掉（接耳機、藍牙斷線）時 helper 以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。
+原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:`。預設輸出裝置換掉（接耳機、藍牙斷線）時 helper 以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。
 
 - 權限查詢走 TCC SPI（同 insidegui/AudioCap 做法），在 helper 內：`--preflight` 不跳視窗、`--request` 跳系統對話框。TCC 把 helper 歸屬到 responsible process（.app），所以從 terminal 直接跑 helper 會以 terminal 的身分查，測試要用 .app。
 - 沒權限時 tap 不報錯，只是沒資料（aggregate device 不會 running），所以 `/start` 先 preflight，denied 就直接顯示警示。

@@ -533,7 +533,7 @@ function toast(text, button, then) {
 /* Notices that stay until they no longer apply. */
 function drawBars() {
   const b = S.bars, bar = (cls, text, a, label) => `<div class="barn ${cls}"><span>${esc(text)}</span>${a ? `<button class="btn" data-a="${a}">${esc(label)}</button>` : ''}<button class="btn icon" data-hide="${cls || 'update'}" aria-label="${tx('close')}">${I('x')}</button></div>`;
-  $('#bars').innerHTML = (b.sys ? bar('bad', tx('bSys'), 'sysSettings', tx('bSysB')) : '') + (b.queue > 2 ? `<div class="barn"><span>${esc(tx('bQueue', b.queue))}</span></div>` : '') + (b.update ? bar('', tx('bUpdate', b.update.version), 'update', tx('bUpdateB')) : '');
+  $('#bars').innerHTML = (b.sys === 'unstable' ? bar('bad', tx('bSysU')) : b.sys ? bar('bad', tx('bSys'), 'sysSettings', tx('bSysB')) : '') + (b.queue > 2 ? `<div class="barn"><span>${esc(tx('bQueue', b.queue))}</span></div>` : '') + (b.update ? bar('', tx('bUpdate', b.update.version), 'update', tx('bUpdateB')) : '');
 }
 function menu() {
   const e = $('#menu');
@@ -805,7 +805,7 @@ const ON = {
   translate: on => { S.tr = on; drawQuick(); },
   translate_usage: u => { S.usage = u; drawQuick(); },
   has_key: on => { S.hasKey = !!on; },
-  sys_audio: d => { if (d.ok) delete S.bars.sys; else if (S.rec || S.starting) S.bars.sys = true; drawBars(); },
+  sys_audio: d => { if (d.ok) delete S.bars.sys; else if (S.rec || S.starting) S.bars.sys = d.why || true; drawBars(); },
   queue: n => { if ((S.bars.queue > 2 ? S.bars.queue : 0) === (n > 2 ? n : 0)) return; S.bars.queue = n; drawBars(); },
   update: u => { S.bars.update = u; drawBars(); },
   upload_progress: p => { S.upload = p; if (S.m?.id === p.meeting) drawDoing(); },
