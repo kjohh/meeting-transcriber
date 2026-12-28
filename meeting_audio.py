@@ -208,12 +208,12 @@ def remove(store: MeetingStore, mid: str, reason: str) -> bool:
     goes to the Trash; an expired recording is really gone."""
     with store.lock:
         folder = store.dir(mid)
-        files = [p for p in (os.path.join(folder, n) for n in (WAV, M4A)) if os.path.exists(p)]
-        for p in files:
+        files = [n for n in (WAV, M4A) if os.path.exists(os.path.join(folder, n))]
+        for name in files:
             if reason == "user":
-                store.trash_file(p)
+                store.trash_file(mid, name)
             else:
-                _remove(p)
+                _remove(os.path.join(folder, name))
         _remove(os.path.join(folder, TMP))
         if files or store.get(mid)["audio"]:
             with store.edit(mid) as m:
@@ -254,6 +254,7 @@ def finish_leftovers(store: MeetingStore) -> None:
     for mid in store.ids():
         folder = store.dir(mid)
         _remove(os.path.join(folder, TMP))
+        _remove(os.path.join(folder, WAV + ".part"))   # an upload cut short
         wav = os.path.join(folder, WAV)
         if store.is_live(mid) or not os.path.exists(wav):
             continue

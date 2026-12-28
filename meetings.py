@@ -30,7 +30,7 @@ from typing import Any, Callable, Iterator, Optional
 log = logging.getLogger("mt")
 
 SCHEMA = 1
-_ID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{6}")
+_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
 
 # Every field with its default. Also what fills the gaps when a file written by
 # another version (or edited by hand) misses some.
@@ -124,7 +124,11 @@ def _normalise(m: Any, mid: str) -> dict:
 
 class MeetingStore:
     def __init__(self, root: str, trash: Callable[[str], None] = move_to_trash) -> None:
-        self.root = root
+        # Everything this class moves or deletes is <root>/<id>[/<name>], with
+        # all three checked, so that a wrong value can't reach other files.
+        if not root or not os.path.isabs(root) or not os.path.normpath(root).strip(os.sep):
+            raise ValueError(f"not a usable library folder: {root!r}")
+        self.root = os.path.normpath(root)
         self.lock = threading.RLock()
         self._trash = trash
         self._live: dict[str, dict] = {}            # meetings this process works on
@@ -133,9 +137,12 @@ class MeetingStore:
     # ── Files ──
 
     def dir(self, mid: str) -> str:
-        if not _ID_RE.fullmatch(mid or ""):   # also keeps "../" out of paths
+        if not isinstance(mid, str) or not _ID_RE.fullmatch(mid):   # no "", "..", "a/b"
             raise MeetingNotFound(mid)
-        return os.path.join(self.root, mid)
+        path = os.path.join(self.root, mid)
+        if os.path.islink(path):    # would lead out of the library
+            raise MeetingNotFound(mid)
+        return path
 
     def _file(self, mid: str) -> str:
         return os.path.join(self.dir(mid), "meeting.json")
@@ -226,8 +233,11 @@ class MeetingStore:
             self._live.pop(mid, None)
             self._summaries.pop(mid, None)
 
-    def trash_file(self, path: str) -> None:
-        self._trash(path)
+    def trash_file(self, mid: str, name: str) -> None:
+        """Move one file of a meeting to the Trash."""
+        if not name or name in (".", "..") or os.path.basename(name) != name:
+            raise ValueError(f"not a file name: {name!r}")
+        self._trash(os.path.join(self.dir(mid), name))
 
     # ── All meetings ──
 
