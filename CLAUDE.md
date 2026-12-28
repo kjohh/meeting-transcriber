@@ -42,7 +42,7 @@ tests/test_speech.py                       ← 語音偵測、斷句、時間戳
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
 scripts/release.sh                         ← 檢查 dmg 已公證 → 傳到 R2（下載用）→ gh release create（備份 + appcast）
-assets/icon.png                            ← 1024×1024 source icon
+assets/icon.png、icon.svg                  ← 1024×1024 來源圖與向量原稿。本體 824，四周留給陰影（macOS 的規格）；平面、單色底
 assets/ggml-silero-v6.2.0.bin              ← 語音偵測模型（Silero VAD，0.9 MB，MIT，直接進 git）
 ~/Library/Logs/Meeting Transcriber/        ← app.log（rotating）+ whisper.log
 meetings/<id>/                             ← 會議庫（同 .config.json 的目錄規則，source mode 已 gitignore）
