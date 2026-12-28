@@ -20,7 +20,11 @@ app.py                                     ← Flask + pywebview entry，錄音�
 meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
-static/index.html                          ← 前端單檔（含 CSS / JS）
+strip.py                                   ← 開會時浮在畫面上的那一條：原生視窗（NSPanel + WKWebView）
+static/index.html、app.css、app.js         ← 主視窗
+static/strip.html                          ← 那一條的頁面
+static/aurora.js                           ← 兩個視窗共用：配色、WebGL 漸層與聲波
+static/text.js                             ← 介面上所有的字，中英各一套；伺服器回的中文訊息也在這裡對照英文
 setup.py                                   ← py2app 打包設定
 requirements.txt                           ← Python deps
 native/Sources/coreaudio_tap/main.swift    ← Core Audio process tap 系統音擷取（+ --preflight / --request 權限查詢）
@@ -30,6 +34,7 @@ scripts/sign-and-package.sh                ← 由內而外簽章 + hardened run
 entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風）/ ad-hoc 開發版多 disable-library-validation
 THIRD_PARTY_NOTICES.md                     ← 第三方授權（App 內「設定 → 關於」顯示）
 tests/test_pure.py                         ← 純函式 unittest：python3.13 -m unittest discover -s tests
+tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
 tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
                                            ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
@@ -63,6 +68,15 @@ coreaudio_tap ─────┘                                                
 ```
 
 ## 關鍵設計決策
+
+### 介面
+
+- **兩個視窗**：主視窗（pywebview）和開會時的那一條（`strip.py`）。兩邊各自連 `/events`，狀態以伺服器為準，互相不直接講話。
+- **那一條為什麼不用 pywebview 開**：它要蓋在全螢幕的會議上、點它不能把 App 叫到前面、沒畫東西的地方要讓點擊穿過去。非作用中 App 的 WKWebView 收不到 hover，所以由原生 timer 每 0.1 秒比對滑鼠位置，再呼叫頁面的 `hover()`。頁面用 `{kind: 'area'}` 回報哪一塊算是那一條。
+- **聲波**：`_bands` 每 100ms 算三個頻段（0 到 1），走 SSE `level`。播放錄音時的波是照文字時間模擬的，不是分析音檔。
+- **漸層**：一個 fragment shader。背景每秒約 12 格、視窗不在前面就停；那一條只在顯示時畫。淡色用高斯往外散，不要加 blur 或遮罩（會切出直邊）；沒聲音時波要淡掉，不要壓成一條線。
+- **文字**都在 `static/text.js`，加字要兩種語言一起加（測試會比對）。不寫死在 HTML 或 JS。選單列與系統對話框的字在 `app.py`（`UI_LOCALIZATION*`、`MENU_EN`）。
+- 所有互動都要有過場；`prefers-reduced-motion` 時關掉。文字對比至少 4.5:1，六組配色都要過。
 
 ### UI 為什麼是 Flask + pywebview，而非 tkinter
 
@@ -142,6 +156,10 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - **`language="en"`**：出現 CJK / 假名（`_CJK_KANA_PUNCT_RE`）= Whisper drift / 幻覺（強制英文不該有中文）。strip 掉那些字,留下真英文,整段都是 CJK 就丟。**這同時讓 prompt chain 保持乾淨,是斷「一個靜音幻覺 chunk 把整場後半雪球成中文亂碼」的關鍵**（長 session 經典失敗模式）。
 - **`auto`**：兩邊都不動（使用者沒宣告語言,中英夾雜可能是真的）。
 
+### 停止錄音與下一場
+
+`/stop` 立刻廣播 `state`，會議變成 `finishing`，等這一場的 chunk 全部轉完（`Session.wait_drained`，不設上限）才算結束。慢的 Mac 可能要一陣子，所以下一場可以先開始：排隊中的 chunk 留在 queue，由同一個 consumer 接著處理，每個 chunk 自己記得屬於哪一場。以前是等 30 秒就放棄，下一次 `/start` 會把剩下的清掉。
+
 ### 語音偵測（Silero VAD）
 
 「有沒有人在講話」一律問 Silero VAD（`_speech_frames`），**不看音量**。舊的 RMS 門檻會把 -38 dBFS 以下的講話整段丟掉，也會把偏小聲的連續講話當成停頓、切成 3.5–5 秒的碎片。用在三個地方：
@@ -164,7 +182,7 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 
 ### EN→ZH 即時翻譯（opt-in）
 
-工具列「🌐 翻譯」toggle（預設關,存 config `translate`,可錄音中即時切 —— 純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_translate_lines`（一個 chunk 切成幾行也只送一次）→ `_maybe_translate` → `_translate_text`（Groq chat,`TRANSLATE_MODEL`,system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。逐字稿轉成左右兩欄（左原文/右譯文,`_lines` 升級成 `list[dict]` 存 `ts/text/tr/tag`）。
+「開始錄音」下面的「翻成中文」開關（預設關，存 config `translate`，錄音中可以切，純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_translate_lines`（一個 chunk 切成幾行也只送一次）→ `_maybe_translate` → `_translate_text`（Groq chat，`TRANSLATE_MODEL`，system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。畫面上每一句是上面原文、下面翻譯，那一條也是兩行。
 
 關鍵限制:翻譯**一律走 Groq**(需金鑰),與 ASR backend 無關 —— 本機 ASR + 雲端翻譯仍會把文字上傳 Groq。Whisper 內建 translate 只能 X→英文,做不到英→中,所以走 LLM。延遲 = ASR + 翻譯,逐句非逐字。`_format_line` 統一 save/download 的雙語輸出格式。
 
@@ -191,7 +209,7 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - `_lines` 是「頁面上看到的」：上次 `/clear` 之後每一場的行接在一起。裡面放的是會議裡**同一個 dict**，所以從頁面或從 API 改都會改到同一行。`/clear` 只清頁面，不刪會議。
 - 正在用的會議由 `MeetingStore` 發同一個 dict（live），其他的從磁碟讀。讀改寫都在 `_library.lock` 裡；這把鎖會做磁碟 I/O，**不能在音訊 callback 或持有 `_buf_lock` 時拿**。
 - chunk 自己帶著所屬的會議，晚到的結果不會寫進下一場。
-- 舊的「草稿」變成會議上的 `unsaved` 標記：啟動時頁面照舊詢問要不要恢復，按捨棄只是拿掉標記。
+- 舊的「草稿」變成會議上的 `unsaved` 標記。新介面不再詢問要不要恢復（會議都在清單裡），啟動時直接拿掉標記。
 - 刪除一律移到垃圾桶。`MeetingStore` 只碰 `<root>/<id>/<固定檔名>`，root、id、檔名都會檢查；程式與測試都沒有遞迴刪除，不要加。
 - 錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
 

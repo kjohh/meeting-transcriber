@@ -16,6 +16,7 @@ Notes:
   when running from the bundle.
 - The Swift coreaudio_tap binary is bundled under Contents/Resources/native/.
 """
+import glob
 import os
 import re
 
@@ -51,7 +52,7 @@ if not SPARKLE_PUBLIC_KEY and os.path.exists("sparkle_public_key.txt"):
     SPARKLE_PUBLIC_KEY = open("sparkle_public_key.txt", encoding="utf-8").read().strip()
 
 DATA_FILES = [
-    ("static", ["static/index.html"]),
+    ("static", sorted(glob.glob("static/*"))),
     ("native/.build/release", ["native/.build/release/coreaudio_tap"]),
     ("models", ["build-cache/ggml-small-q5_1.bin"]),
     ("assets", ["assets/ggml-silero-v6.2.0.bin"]),
@@ -79,6 +80,8 @@ OPTIONS = {
         "meeting_audio",
         "meetings",
         "speakers",
+        "strip",
+        "WebKit",
     ],
     # Packages listed here are extracted as plain directories instead of being
     # zipped into python313.zip. Required for any package shipping dylibs

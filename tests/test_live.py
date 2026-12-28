@@ -1,0 +1,252 @@
+"""Around a recording: stopping while the transcription is behind, what the
+wave shows, and the settings of the look."""
+import pathlib
+import re
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from _app import A, SR, AppCase, noise, silence
+
+
+class FakeDevices(AppCase):
+    """/start and /stop as the page calls them; the test plays the microphone.
+    *decode* stands in for Whisper."""
+
+    def setUp(self):
+        super().setUp()
+        self.gate = threading.Event()   # transcription waits for this
+        self.heard = []
+
+        def decode(audio, prompt):
+            self.gate.wait(20)
+            self.heard.append(len(audio))
+            return A._whole(f"chunk {len(self.heard)}", len(audio) / SR)
+
+        speech = lambda audio: np.ones(max(1, len(audio) // 512), bool)
+        for name, value in {
+            "_transcribe_local": decode, "_speech_frames": speech,
+            "_ensure_local_worker": lambda path: None, "_system_audio_permission": lambda: "denied",
+            "_sys_capture_supervisor": lambda: None, "_start_caffeinate": lambda: None,
+            "_stop_caffeinate": lambda: None, "BINARY": __file__, "_session_key": "",
+            "CHUNK_POLL": 0.005, "_transcribe_queue": A.queue.Queue(maxsize=8),
+            "_consumer_should_exit": threading.Event(), "_transcribe_consumer_thread": None,
+            "_chunk_worker_thread": None, "_mic_stream": None, "_finishing": set(),
+        }.items():
+            p = mock.patch.object(A, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(A.sd, "InputStream", mock.MagicMock())
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(self.gate.set)
+
+    def start(self):
+        r = self.post("/start", language="en", backend="local")
+        self.assertTrue(r["ok"], r)
+        return r["meeting"]
+
+    def talk(self, seconds=2):
+        for _ in range(int(seconds * 10)):
+            A._mic_cb(noise(0.1, -25).reshape(-1, 1), SR // 10, None, None)
+        time.sleep(0.05)
+
+    def stop_in_background(self):
+        t = threading.Thread(target=lambda: self.post("/stop"), daemon=True)
+        t.start()
+        return t
+
+    def state(self, mid):
+        return next(m["state"] for m in self.get("/meetings")["meetings"] if m["id"] == mid)
+
+
+class Stopping(FakeDevices):
+    def test_meeting_is_finishing_until_all_is_transcribed(self):
+        mid = self.start()
+        self.talk()
+        stop = self.stop_in_background()
+        self.wait(lambda: self.state(mid) == "finishing")
+        self.wait(lambda: {"recording": False, "paused": False} in self.sent("state"))
+        self.assertIsNone(self.library.get(mid)["ended"])
+        self.gate.set()
+        stop.join(10)
+        self.assertEqual(self.state(mid), "ready")
+        self.assertEqual([l["text"] for l in self.on_disk(mid)["lines"]], ["chunk 1"])
+
+    def test_next_recording_starts_while_the_last_is_behind(self):
+        """Nothing of the first is lost, nothing of it lands in the second, and
+        the lines stay in order (one consumer)."""
+        first = self.start()
+        self.talk(3)
+        stop1 = self.stop_in_background()
+        self.wait(lambda: self.state(first) == "finishing")
+        second = self.start()
+        self.assertEqual((self.state(first), self.state(second)), ("finishing", "recording"))
+        self.talk(2)
+        stop2 = self.stop_in_background()
+        self.wait(lambda: self.state(second) == "finishing")
+        self.gate.set()
+        stop1.join(10)
+        stop2.join(10)
+        self.assertFalse(stop1.is_alive() or stop2.is_alive())
+        self.assertEqual([[l["text"] for l in self.on_disk(m)["lines"]] for m in (first, second)],
+                         [["chunk 1"], ["chunk 2"]])
+        self.assertEqual([self.state(m) for m in (first, second)], ["ready", "ready"])
+
+    def test_other_settings_wait_for_the_last_chunks(self):
+        """They were spoken in the old language, for the old model."""
+        first = self.start()
+        self.talk()
+        stop = self.stop_in_background()
+        self.wait(lambda: self.state(first) == "finishing")
+        t = threading.Thread(target=lambda: self.post("/start", language="zh", backend="local"), daemon=True)
+        t.start()
+        time.sleep(0.3)
+        self.assertEqual((A._recording, A._language), (False, "en"))
+        self.gate.set()
+        t.join(10)
+        stop.join(10)
+        self.assertEqual((A._recording, A._language), (True, "zh"))
+        self.assertEqual([l["text"] for l in self.on_disk(first)["lines"]], ["chunk 1"])
+        self.post("/stop")
+
+    def test_consumer_that_has_left_is_replaced(self):
+        self.gate.set()
+        for n in (1, 2):
+            mid = self.start()
+            self.talk()
+            self.post("/stop")
+            self.assertEqual([l["text"] for l in self.on_disk(mid)["lines"]], [f"chunk {n}"])
+            time.sleep(0.8 * (n == 1))
+
+    def test_stop_without_a_word(self):
+        mid = self.start()
+        self.post("/stop")
+        self.assertNotIn(mid, [m["id"] for m in self.get("/meetings")["meetings"]])
+        self.assertEqual(A._finishing, set())
+
+
+class Wave(AppCase):
+    def tone(self, hz, dbfs=-20):
+        t = np.arange(SR // 10) / SR
+        return (np.sqrt(2) * 10 ** (dbfs / 20) * np.sin(2 * np.pi * hz * t)).astype(np.float32)
+
+    def test_each_band_answers_to_its_pitch(self):
+        for band, hz in enumerate((200, 900, 3000)):
+            b = A._bands(self.tone(hz))
+            self.assertEqual(int(np.argmax(b)), band)
+            self.assertGreater(b[band], 0.8)
+
+    def test_quiet_room_is_flat_and_nothing_exceeds_one(self):
+        self.assertEqual(max(A._bands(silence(0.1))), 0)
+        self.assertLess(max(A._bands(noise(0.1, -65))), 0.05)
+        self.assertLessEqual(max(A._bands(np.ones(SR // 10, np.float32))), 1)
+
+    def test_event_says_who_is_louder(self):
+        A._recording = True
+        A._sys_ready.set()
+        for mic, sys_, who in ((-20, -45, "mic"), (-45, -20, "sys")):
+            A._sys_bands = A._bands(self.tone(300, sys_))
+            A._mic_cb(self.tone(300, mic).reshape(-1, 1), SR // 10, None, None)
+            self.assertEqual(self.sent("level")[-1]["who"], who)
+        # system audio that stops arriving doesn't leave the wave hanging
+        A._mic_cb(silence(0.1).reshape(-1, 1), SR // 10, None, None)
+        self.assertEqual(self.sent("level")[-1]["bands"], [0, 0, 0])
+
+
+class Look(AppCase):
+    def test_saved_and_announced(self):
+        self.assertEqual(A.load_look(), {"palette": "mist", "lang": "zh"})
+        self.post("/look", palette="mono")
+        self.post("/look", lang="en")
+        self.assertEqual(A.load_look(), {"palette": "mono", "lang": "en"})
+        self.assertEqual(self.sent("look")[-1], {"palette": "mono", "lang": "en"})
+
+    def test_unknown_values_change_nothing(self):
+        self.post("/look", 400, palette="neon")
+        self.post("/look", 400, lang="fr")
+        self.assertEqual(A.load_look(), {"palette": "mist", "lang": "zh"})
+
+    def test_settings_changed_at_once_all_survive(self):
+        jobs = [threading.Thread(target=f, args=(v,)) for f, v in (
+            (A.save_backend, "cloud"), (A.save_translate, True), (A.save_audio_retention, "30d"),
+            (A.save_export_format, "md"), (A.save_zh_model, "large-v3-turbo-q8_0")) for _ in range(6)]
+        for j in jobs:
+            j.start()
+        for j in jobs:
+            j.join()
+        self.assertEqual((A.load_backend(), A.load_translate(), A.load_audio_retention(), A.load_export_format()),
+                         ("cloud", True, "30d", "md"))
+
+    def test_language_of_the_last_meeting_is_remembered(self):
+        self.assertEqual(A.load_language(), "zh")
+        self.post("/language", language="en")
+        self.assertEqual(A.load_language(), "en")
+
+
+class Export(AppCase):
+    def meeting(self, sys_speech):
+        line = lambda **kw: A.meetings.make_line(ts="10:00:00", **kw)
+        return self.stored(line(text="Hello", tr="你好", source="sys"), line(text="Hi", source="mic"),
+                           title="Plan", duration=600, sys_speech=sys_speech)
+
+    def text(self, mid, query=""):
+        return self.http.get(f"/meetings/{mid}/export?format=txt{query}").get_data(as_text=True)
+
+    def test_names_the_speakers_of_a_call_only(self):
+        self.assertEqual(self.text(self.meeting(30.0)), "[10:00:00] 對方: Hello\n    ↳ 你好\n[10:00:00] 我: Hi")
+        self.assertNotIn("對方", self.text(self.meeting(0.0)))      # everyone in one room
+
+    def test_translation_and_details_are_optional(self):
+        mid = self.meeting(30.0)
+        self.assertNotIn("你好", self.text(mid, "&translation=0"))
+        A.save_vocab("# note\nBerlin\njonas=>Jonas\n")
+        out = self.text(mid, "&details=1")
+        self.assertTrue(out.startswith("會議：Plan\n時間："), out)
+        self.assertIn("長度：10 分鐘\n詞彙：", out)
+        self.assertIn("Berlin", out)
+        self.assertNotIn("# note", out)
+        self.assertIn("Hello", out)
+
+    def test_markdown_with_details_keeps_its_header_once(self):
+        out = self.http.get(f"/meetings/{self.meeting(30.0)}/export?format=md&details=1").get_data(as_text=True)
+        self.assertEqual((out.count("# Plan"), out.count("會議時間"), out.count("長度")), (1, 1, 1))
+
+    def test_search_finds_translations(self):
+        mid = self.meeting(30.0)
+        (hit,) = self.get("/meetings/search?q=你好")["results"]
+        self.assertEqual((hit["meeting"]["id"], hit["lines"], hit["snippet"]), (mid, [0], "你好"))
+
+
+class Words(unittest.TestCase):
+    """The interface says the same things in both languages."""
+
+    def test_menus_go_back_and_forth(self):
+        for zh in ("隱藏 Meeting Transcriber", "設定…", "錄音", "匯入錄音檔…", "Window"):
+            en = A.menu_title(zh, "en")
+            self.assertEqual((A.menu_title(en, "zh"), A.menu_title(en, "en")), (zh, en))
+        self.assertEqual(A.UI_LOCALIZATION.keys(), A.UI_LOCALIZATION_EN.keys())
+
+    def test_page_text_exists_in_both(self):
+        static = pathlib.Path(A.__file__).parent / "static"
+        read = lambda name: (static / name).read_text(encoding="utf-8")
+        with_quotes = r"'(?:[^'\\\\]|\\\\.)*'|`[^`]*`"
+        zh, en = re.search(r"\nzh: \{(.*?)\n\},\nen: \{(.*?)\n\}\};", read("text.js"), re.S).groups()
+        keys = []
+        for block in (zh, en):
+            flat = re.sub(with_quotes, "''", block)
+            while re.search(r"[\[({][^\[\](){}]*[\])}]", flat):
+                flat = re.sub(r"[\[({][^\[\](){}]*[\])}]", "", flat)
+            keys.append(set(re.findall(r"(\w+):", flat)))
+        self.assertEqual(keys[0] ^ keys[1], set())
+        self.assertGreater(len(keys[0]), 150)
+        used = set(re.findall(r"tx\('(\w+)'[,)]", read("app.js") + read("strip.html")))
+        used |= set(re.findall(r'data-(?:i|al|ph)="(\w+)"', read("index.html")))
+        self.assertEqual(used - keys[0], set())
+
+
+if __name__ == "__main__":
+    unittest.main()

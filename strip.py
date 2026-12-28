@@ -1,0 +1,190 @@
+"""The recorder strip: the frameless bar that floats over a call.
+
+A window of its own instead of a second pywebview one, because it has to do
+what an ordinary window can't: stay above a full-screen call on every Space,
+take a click without bringing this app to the front, and let clicks through
+wherever nothing is drawn. The page in it is static/strip.html.
+
+Everything here runs on the main thread; the public functions can be called
+from any thread.
+"""
+import logging
+
+import AppKit
+import objc
+import WebKit
+from Foundation import NSURL, NSMakeRect, NSObject, NSTimer, NSURLRequest
+from PyObjCTools import AppHelper
+
+log = logging.getLogger("mt")
+
+WIDTH, HEIGHT = 780, 220        # room for the haze to fade out in
+BOTTOM_GAP = 40                 # from the Dock to the window, first time
+
+_strip = None
+
+
+class _Panel(AppKit.NSPanel):
+    def canBecomeKeyWindow(self):
+        return False            # typing stays in the call
+
+    def canBecomeMainWindow(self):
+        return False
+
+
+class _View(WebKit.WKWebView):
+    def acceptsFirstMouse_(self, event):
+        return True             # the first click counts although another app is active
+
+
+class _Strip(NSObject):
+    """Owns the panel. The page says which part of the window is the strip
+    ({area: [x, y, w, h]}); a timer compares that with the pointer, since a web
+    view in an inactive app gets no hover events."""
+
+    @objc.python_method
+    def setup(self, url, on_moved, on_opened, origin):
+        self.on_moved, self.on_opened = on_moved, on_opened
+        self.origin = origin
+        self.area = (0, 0, WIDTH, HEIGHT)
+        self.hover = False
+        self.grab = None
+        self.timer = None
+        self.shown = False
+        style = AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel
+        w = self.window = _Panel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, WIDTH, HEIGHT), style, AppKit.NSBackingStoreBuffered, False)
+        w.setOpaque_(False)
+        w.setBackgroundColor_(AppKit.NSColor.clearColor())
+        w.setHasShadow_(False)
+        w.setLevel_(AppKit.NSStatusWindowLevel)
+        w.setHidesOnDeactivate_(False)
+        w.setReleasedWhenClosed_(False)
+        w.setIgnoresMouseEvents_(True)
+        w.setCollectionBehavior_(AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                                 | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                                 | AppKit.NSWindowCollectionBehaviorStationary
+                                 | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
+        conf = WebKit.WKWebViewConfiguration.alloc().init()
+        conf.setWebsiteDataStore_(WebKit.WKWebsiteDataStore.nonPersistentDataStore())
+        conf.userContentController().addScriptMessageHandler_name_(self, "strip")
+        v = self.view = _View.alloc().initWithFrame_configuration_(
+            NSMakeRect(0, 0, WIDTH, HEIGHT), conf)
+        v.setValue_forKey_(False, "drawsBackground")
+        w.setContentView_(v)
+        v.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+        return self
+
+    @objc.python_method
+    def js(self, code):
+        self.view.evaluateJavaScript_completionHandler_(code, None)
+
+    # ── what the page tells us ──
+
+    def userContentController_didReceiveScriptMessage_(self, _controller, message):
+        msg = message.body()
+        kind = str(msg.get("kind", ""))
+        if kind == "area":
+            self.area = tuple(float(n) for n in msg["rect"])
+        elif kind == "grab":
+            p, f = AppKit.NSEvent.mouseLocation(), self.window.frame()
+            self.grab = (p.x - f.origin.x, p.y - f.origin.y)
+            self.tick(fast=True)
+        elif kind == "drop":
+            self.grab = None
+            self.tick(fast=False)
+            o = self.window.frame().origin
+            self.origin = [o.x, o.y]
+            self.on_moved(self.origin)
+        elif kind == "open":
+            self.on_opened()
+
+    # ── pointer ──
+
+    @objc.python_method
+    def tick(self, fast):
+        """10 times a second is enough for hover; dragging follows the screen."""
+        if self.timer is not None:
+            self.timer.invalidate()
+        self.timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+            1 / 60 if fast else 0.1, self, b"pointer:", None, True)
+        AppKit.NSRunLoop.mainRunLoop().addTimer_forMode_(self.timer, AppKit.NSRunLoopCommonModes)
+
+    def pointer_(self, _timer):
+        p = AppKit.NSEvent.mouseLocation()
+        if self.grab is not None:
+            if AppKit.NSEvent.pressedMouseButtons() & 1:
+                self.window.setFrameOrigin_(AppKit.NSMakePoint(p.x - self.grab[0], p.y - self.grab[1]))
+                return
+            self.js("dropped()")    # the page missed the button going up
+            return
+        f = self.window.frame()
+        x, y, w, h = self.area
+        inside = (x <= p.x - f.origin.x <= x + w
+                  and y <= HEIGHT - (p.y - f.origin.y) <= y + h)
+        if inside != self.hover:
+            self.hover = inside
+            self.window.setIgnoresMouseEvents_(not inside)
+            self.js(f"hover({'true' if inside else 'false'})")
+
+    # ── showing ──
+
+    @objc.python_method
+    def place(self):
+        """Where it was last time, if that is still on a screen."""
+        if self.origin:
+            x, y = self.origin
+            middle = AppKit.NSMakePoint(x + WIDTH / 2, y + HEIGHT / 2)
+            for s in AppKit.NSScreen.screens():
+                if AppKit.NSPointInRect(middle, s.visibleFrame()):
+                    return self.window.setFrameOrigin_(AppKit.NSMakePoint(x, y))
+        s = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
+        v = s.visibleFrame()
+        self.window.setFrameOrigin_(AppKit.NSMakePoint(
+            v.origin.x + (v.size.width - WIDTH) / 2, v.origin.y + BOTTOM_GAP))
+
+    @objc.python_method
+    def show(self):
+        if self.shown:
+            return
+        self.shown = True
+        self.place()
+        self.window.orderFrontRegardless()      # without activating this app
+        self.tick(fast=False)
+        self.js("appear()")
+
+    @objc.python_method
+    def hide(self):
+        if not self.shown:
+            return
+        self.shown = False
+        self.js("vanish()")                     # fades, then:
+        self.performSelector_withObject_afterDelay_(b"gone:", None, 0.7)
+
+    def gone_(self, _):
+        if self.shown:
+            return                              # a new recording came first
+        if self.timer is not None:
+            self.timer.invalidate()
+            self.timer = None
+        self.hover, self.grab = False, None
+        self.window.setIgnoresMouseEvents_(True)
+        self.window.orderOut_(None)
+
+
+def create(url, on_moved, on_opened, origin=None):
+    """Prepare the strip, hidden. *origin*: where it was left ([x, y])."""
+    def _do():
+        global _strip
+        try:
+            _strip = _Strip.alloc().init().setup(url, on_moved, on_opened, origin)
+        except Exception:
+            log.exception("the recorder strip could not be created")
+    AppHelper.callAfter(_do)
+
+
+def show(on: bool):
+    def _do():
+        if _strip is not None:
+            _strip.show() if on else _strip.hide()
+    AppHelper.callAfter(_do)

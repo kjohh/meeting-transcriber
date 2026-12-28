@@ -280,18 +280,22 @@ class MeetingStore:
         return out
 
     def search(self, query: str) -> list[dict]:
-        """Meetings whose title or lines contain *query* (case ignored):
-        [{"meeting": summary, "title_match": bool, "lines": [index, …]}]."""
+        """Meetings whose title, lines or translations contain *query* (case ignored):
+        [{"meeting": summary, "title_match": bool, "lines": [index, …],
+        "snippet": the first matching text}]."""
         q = query.strip().casefold()
         if not q:
             return []
         out = []
         for m in self._each():
             with self.lock:
-                hits = [i for i, l in enumerate(m["lines"]) if q in str(l["text"]).casefold()]
+                hits = [i for i, l in enumerate(m["lines"])
+                        if q in str(l["text"]).casefold() or q in str(l["tr"]).casefold()]
                 in_title = q in m["title"].casefold()
                 if hits or in_title:
-                    out.append({"meeting": self.summary(m), "title_match": in_title, "lines": hits})
+                    out.append({"meeting": self.summary(m), "title_match": in_title, "lines": hits,
+                                "snippet": next((t for i in hits[:1] for t in (m["lines"][i]["text"], m["lines"][i]["tr"])
+                                                 if q in str(t).casefold()), "")})
         out.sort(key=lambda r: (r["meeting"]["started"], r["meeting"]["id"]), reverse=True)
         return out
 

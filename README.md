@@ -9,7 +9,7 @@
 | 🌐 Cloud (Groq) | `whisper-large-v3-turbo` | 0.5–1s | 音訊經 Groq server | 免費 Groq API key |
 | 🔒 Local (whisper.cpp) | `large-v3-turbo-q8_0` / `breeze-q8` | 1–3s（Apple Silicon Mac） | 完全本機 | 內建基本模型，開箱即用；中文強化模型背景自動下載 |
 
-Local 模式預設用通用 Whisper turbo 處理所有語言；當你在工具列把語言切成「強制中文」時，才會自動換用 **Breeze ASR 25**（聯發科繁中強化版），辨識中文 / 中英夾雜場景顯著優於通用 Whisper。
+Local 模式預設用通用 Whisper turbo 處理所有語言；當你在「開始錄音」下面把語言切成「中文」時，才會自動換用 **Breeze ASR 25**（聯發科繁中強化版），辨識中文 / 中英夾雜場景顯著優於通用 Whisper。
 
 ## 安裝（給使用者）
 
