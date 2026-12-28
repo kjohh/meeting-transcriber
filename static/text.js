@@ -42,7 +42,7 @@ zh: {
   sFmt: '匯出格式', sFmtH: '儲存檔案時的預設', fmt: {txt: '純文字（.txt）', md: 'Markdown（.md）'},
   sHelp: '說明', hGuide: '重新看引導', hLogs: '顯示記錄檔', hNotices: '第三方授權',
 
-  bSys: '錄不到電腦的聲音，現在只錄麥克風。對方說的話不會進逐字稿。', bSysS: '錄不到電腦的聲音，只錄到麥克風', bSysB: '打開系統設定', bQueue: n => `還有 ${n} 段等著轉錄，會慢一點出現`, bUpdate: v => `有新版本 ${v}`, bUpdateB: '前往下載',
+  bSys: '錄不到電腦的聲音，現在只錄麥克風。對方說的話不會進逐字稿。', bSysS: '錄不到電腦的聲音，只錄到麥克風', gapFail: '剛才那段沒有轉錄成功', gapSkip: '轉錄跟不上，略過了幾秒', bSysB: '打開系統設定', bQueue: n => `還有 ${n} 段等著轉錄，會慢一點出現`, bUpdate: v => `有新版本 ${v}`, bUpdateB: '前往下載',
 
   obOf: (a, b) => `第 ${a} 步，共 ${b} 步`, obNext: '下一步', obPrev: '上一步', obGo: '開始使用',
   ob1: '歡迎', ob1P: 'Meeting Transcriber 會同時錄你的麥克風和電腦播放的聲音，即時轉成逐字稿。線上、現場、混合會議都能用。', ob1Q: '接下來幾步完成設定。',
@@ -93,7 +93,7 @@ en: {
   sFmt: 'Export format', sFmtH: 'Default when you save a file', fmt: {txt: 'Plain text (.txt)', md: 'Markdown (.md)'},
   sHelp: 'Help', hGuide: 'Show the guide again', hLogs: 'Show log files', hNotices: 'Third-party licences',
 
-  bSys: 'Can’t hear this Mac’s audio, recording the microphone only. The other side won’t be in the transcript.', bSysS: 'Can’t hear this Mac, microphone only', bSysB: 'Open System Settings', bQueue: n => `${n} pieces waiting to be transcribed, text will take longer to appear`, bUpdate: v => `Version ${v} is available`, bUpdateB: 'Download',
+  bSys: 'Can’t hear this Mac’s audio, recording the microphone only. The other side won’t be in the transcript.', bSysS: 'Can’t hear this Mac, microphone only', gapFail: 'The last part was not transcribed', gapSkip: 'Fell behind, a few seconds were skipped', bSysB: 'Open System Settings', bQueue: n => `${n} pieces waiting to be transcribed, text will take longer to appear`, bUpdate: v => `Version ${v} is available`, bUpdateB: 'Download',
 
   obOf: (a, b) => `Step ${a} of ${b}`, obNext: 'Next', obPrev: 'Back', obGo: 'Get started',
   ob1: 'Welcome', ob1P: 'Meeting Transcriber records your microphone and your Mac’s audio together and turns them into text as you talk. It works for calls, in-person and hybrid meetings.', ob1Q: 'A few steps and you are set.',

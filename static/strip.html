@@ -21,7 +21,7 @@ body{color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang T
 #win svg{transition:transform .5s var(--spring)}.open #win svg{transform:rotate(180deg)}.drag #fl{cursor:grabbing}
 .in{position:absolute;inset:0;display:flex;align-items:center;gap:11px;padding:0 20px;transform:translateY(8px);transition:transform .7s var(--spring)}
 .on .in{transform:none}.drag .in{transform:scale(1.02)}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;transition:opacity .3s,background-color .3s}.deaf .dot{background:#b45309}.paused .dot{opacity:.35}.wrap .dot{opacity:0}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;transition:opacity .3s,background-color .3s}.deaf .dot,.gap .dot{background:#b45309}.paused .dot{opacity:.35}.wrap .dot{opacity:0}
 time{font-weight:600;font-variant-numeric:tabular-nums}
 .one{position:relative;flex:1;height:30px}.duo .one{height:58px}
 .one>div{position:absolute;inset:0;display:flex;gap:9px;align-items:center;font-size:16px;font-weight:500;transition:opacity .35s var(--out),transform .5s var(--out),filter .35s}
@@ -48,7 +48,7 @@ button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7
 {
 const $ = id => document.getElementById(id), root = document.body.classList;
 const tell = (kind, more) => window.webkit?.messageHandlers?.strip?.postMessage({kind, ...more});
-let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0, open = false;
+let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0, gap = '', open = false;
 
 /* ── the haze follows the content: as wide as the text, wider with the buttons ── */
 const BASE = 110;
@@ -100,9 +100,11 @@ function refit() {
 function speak() {
   $('fl').classList.toggle('duo', translate);
   if (wrapping) return say('', tx('wrap'));
-  if (open && !paused && !(deaf && Date.now() < deaf)) return say('', tx('recording'));
   if (paused) return say('', tx('paused'));
-  if (deaf && (!last || Date.now() < deaf)) return say('', tx('bSysS'));
+  if (deaf && Date.now() < deaf) return say('', tx('bSysS'));
+  if (gap) return say('', tx(gap));
+  if (open) return say('', tx('recording'));
+  if (deaf && !last) return say('', tx('bSysS'));
   last ? say(last.source, last.text, translate && last.tr) : say('', tx('wait'));
 }
 
@@ -114,6 +116,7 @@ function add(d, fresh) {
   s.textContent = d.text;
   if (translate && d.tr) { const b = document.createElement('b'); b.textContent = d.tr; s.append(b); }
   p.append(s);
+  if (d.tag === 'dropped') p.style.color = '#8a3d06';
   if (fresh) p.className = 'new';
   log.append(p);
   if (!root.contains('back')) latest(fresh);
@@ -139,7 +142,7 @@ function clock() { const s = seconds(), p = n => String(n).padStart(2, '0'); $('
 setInterval(() => visible && clock(), 500);
 
 function state(d) {
-  if (d.recording && !recording) { banked = 0; last = null; wrapping = false; hears(true); $('log').textContent = ''; if (open) unfold(false); }
+  if (d.recording && !recording) { banked = 0; last = null; gap = ''; root.remove('gap'); wrapping = false; hears(true); $('log').textContent = ''; if (open) unfold(false); }
   const running = d.recording && !d.paused;
   if (running && !since) since = Date.now();
   if (!running && since) { banked += Date.now() - since; since = 0; }
@@ -157,6 +160,17 @@ function state(d) {
 /* The other side can't be heard. Said for a while, then only the dot tells. */
 function hears(on) { deaf = on ? 0 : Date.now() + 8000; root.toggle('deaf', !on); if (!on) setTimeout(() => visible && speak(), 8100); }
 
+/* A part that could not be transcribed, or was skipped, stays said until the
+   next line that worked: the last caption would look like silence. */
+function heard(d) {
+  const was = gap;
+  gap = d.tag !== 'dropped' ? '' : d.text.startsWith('⚠ 略過') ? 'gapSkip' : 'gapFail';
+  root.toggle('gap', !!gap);
+  if (gap) add({...d, source: '', text: said(d.text)}, true);
+  else { last = d.in_person === false ? d : {...d, source: ''}; add(last, true); }
+  if (!paused && (!open || gap !== was)) speak();
+}
+
 const voice = Aurora.voice(), es = new EventSource('/events');
 function look(l) { Aurora.palette(l.palette); LANG = l.lang; $('endt').textContent = tx('end'); $('wint').textContent = tx(open ? 'fold' : 'talk'); $('newt').textContent = tx('newest'); $('end').setAttribute('aria-label', tx('end')); if (visible) speak(); }
 es.onmessage = ({data}) => {
@@ -167,7 +181,7 @@ es.onmessage = ({data}) => {
   else if (type === 'look') look(d);
   else if (type === 'sys_audio') { hears(d.ok); if (visible) speak(); }
   else if (type === 'translate') { translate = d; if (visible) speak(); }
-  else if (type === 'transcript' && recording && d.tag !== 'dropped' && d.live) { last = d.in_person === false ? d : {...d, source: ''}; add(last, true); if (!paused && !open) speak(); }
+  else if (type === 'transcript' && recording && d.live) heard(d);
 };
 
 /* ── called by strip.py ── */
