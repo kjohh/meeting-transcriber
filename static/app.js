@@ -713,6 +713,20 @@ document.addEventListener('focusout', async e => {
   if (!await call('PATCH', `/meetings/${m.id}/lines/${i}`, {[field]: now})) { l[field] = was; e.target.textContent = was; return; }
   if (field === 'text') learnFrom(was, now);
 });
+/* There is no title bar: empty places move the window instead. A press only
+   becomes a drag once it moves, so clicks and double-clicks still arrive. */
+const TOP = 52;
+const empty = e => !e.target.closest('button,input,select,a,label,textarea,[contenteditable],.dlg,.pop,.qp,.toast')
+  && (e.clientY < TOP || !e.target.closest('.list,.body,.pbody,.play,.bars,.qn,.veil'));
+let press = null;
+document.addEventListener('mousedown', e => { press = e.button === 0 && empty(e) ? [e.screenX, e.screenY] : null; });
+document.addEventListener('mousemove', e => {
+  if (!press || Math.hypot(e.screenX - press[0], e.screenY - press[1]) < 3) return;
+  press = null;
+  native()?.drag_window?.();      // checks that the button is still down
+});
+document.addEventListener('mouseup', () => { press = null; });
+document.addEventListener('dblclick', e => { if (e.clientY < TOP && empty(e)) native()?.title_double_click?.(); });
 document.addEventListener('keydown', e => {
   const t = e.target, dialogOpen = !$('#veil').classList.contains('off');
   if (e.key === 'Escape') { if (dialogOpen) { if (!mustAnswer()) undialog(); } else if (t.id === 'q' && S.q) { t.value = ''; search(''); } else { shut(); t.blur?.(); } return; }

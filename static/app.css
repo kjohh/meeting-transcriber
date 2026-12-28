@@ -105,6 +105,8 @@ html,body,#win{height:100%}body{overflow:hidden;cursor:default;user-select:none;
 .win{grid-template-columns:276px minmax(0,1fr);border-radius:0;box-shadow:none}
 .top{padding-top:26px}.pop{top:72px}
 /* The right panel is there only while something is being done. */
+/* The title is as wide as its words, so the rest of the row can move the window. */
+@supports(field-sizing:content){.title{field-sizing:content;width:auto;max-width:100%}}
 .body{grid-template-columns:minmax(0,1fr) 0;column-gap:0;transition:grid-template-columns .6s var(--out),column-gap .6s var(--out)}.body.side{grid-template-columns:minmax(0,1fr) 300px;column-gap:10px}
 .sum{overflow:hidden auto;padding:18px 0 24px;opacity:0;transform:translateX(12px);transition:opacity .35s var(--out),transform .6s var(--out)}.side .sum{opacity:1;transform:none}.sum>div{width:300px;padding:0 20px}.sum>div>p{color:var(--sub)}
 .play{inset-inline-end:14px;transition:box-shadow var(--l) var(--out),inset .6s var(--out),opacity .3s,transform .5s var(--out)}.side~.play{inset-inline-end:324px}.play.off{opacity:0;transform:translateY(16px);pointer-events:none}

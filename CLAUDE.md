@@ -20,6 +20,7 @@ app.py                                     ← Flask + pywebview entry，錄音�
 meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
+mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
 strip.py                                   ← 開會時浮在畫面上的那一條：原生視窗（NSPanel + WKWebView）
 static/index.html、app.css、app.js         ← 主視窗
 static/strip.html                          ← 那一條的頁面
@@ -72,6 +73,7 @@ coreaudio_tap ─────┘                                                
 ### 介面
 
 - **兩個視窗**：主視窗（pywebview）和開會時的那一條（`strip.py`）。兩邊各自連 `/events`，狀態以伺服器為準，互相不直接講話。
+- **沒有標題列**（`mainwindow.py`）：pywebview 會把標題列塗成灰色，而頁面延伸到頂之後，那一塊的點擊全被 WKWebView 收走，macOS 不會開始拖動。所以灰色要自己清掉，拖動由頁面判斷（`app.js` 的 `empty()`：空白處按住移動 3px 以上）再交給 `performWindowDragWithEvent_`。空的 NSToolbar 只是為了把紅綠燈往內移，全螢幕時要藏起來。新增的可點元件如果不是 button、input 這類，要加進 `empty()` 的排除清單。
 - **那一條為什麼不用 pywebview 開**：它要蓋在全螢幕的會議上、點它不能把 App 叫到前面、沒畫東西的地方要讓點擊穿過去。非作用中 App 的 WKWebView 收不到 hover，所以由原生 timer 每 0.1 秒比對滑鼠位置，再呼叫頁面的 `hover()`。頁面用 `{kind: 'area'}` 回報哪一塊算是那一條。
 - **聲波**：`_bands` 每 100ms 算三個頻段（0 到 1），走 SSE `level`。播放錄音時的波是照文字時間模擬的，不是分析音檔。
 - **漸層**：一個 fragment shader。背景每秒約 12 格、視窗不在前面就停；那一條只在顯示時畫。淡色用高斯往外散，不要加 blur 或遮罩（會切出直邊）；沒聲音時波要淡掉，不要壓成一條線。

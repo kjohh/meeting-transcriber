@@ -4405,6 +4405,16 @@ if __name__ == "__main__":
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 
+        def drag_window(self):
+            from PyObjCTools import AppHelper
+            import mainwindow
+            AppHelper.callAfter(mainwindow.drag)
+
+        def title_double_click(self):
+            from PyObjCTools import AppHelper
+            import mainwindow
+            AppHelper.callAfter(mainwindow.double_click)
+
         def reveal_logs(self):
             """Show the log folder in Finder (Settings → 顯示記錄檔)."""
             os.makedirs(LOG_DIR, exist_ok=True)
@@ -4544,6 +4554,13 @@ if __name__ == "__main__":
     )
     _main_window = window
 
+    # The page is the whole window. Before it shows, or the gray bar flashes.
+    import mainwindow
+
+    def _dress():
+        mainwindow.dress(window.native)
+    window.events.before_show += _dress
+
     # The bar that floats over the call while recording.
     import strip
 
@@ -4634,12 +4651,6 @@ if __name__ == "__main__":
             from PyObjCTools import AppHelper
 
             def _assign():
-                # The page is the whole window, up to the traffic lights.
-                w = window.native
-                w.setStyleMask_(w.styleMask() | AppKit.NSWindowStyleMaskFullSizeContentView)
-                w.setTitlebarAppearsTransparent_(True)
-                w.setTitleVisibility_(AppKit.NSWindowTitleHidden)
-
                 def walk(menu):
                     for item in menu.itemArray():
                         key = SHORTCUTS.get(str(item.title()))

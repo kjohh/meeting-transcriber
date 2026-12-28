@@ -77,6 +77,7 @@ OPTIONS = {
         "AVFoundation",
         "Security",
         # Our own modules next to app.py (also found by the analyser).
+        "mainwindow",
         "meeting_audio",
         "meetings",
         "speakers",
