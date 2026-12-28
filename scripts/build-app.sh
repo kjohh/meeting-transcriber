@@ -73,7 +73,13 @@ fi
 (cd native && swift build -c release)
 
 # 4. py2app
-rm -rf build dist
+# An open Finder window writes .DS_Store into dist while it is being deleted,
+# and rm then stops with "Directory not empty".
+for try in 1 2 3 4 5; do
+  rm -rf build dist && break
+  [ "$try" = 5 ] && { echo "✗ could not empty dist/. Close its Finder window and run this again." >&2; exit 1; }
+  sleep 0.5
+done
 "$PY" setup.py py2app
 
 # 4b. Embed Sparkle.framework. XPCServices are only for sandboxed apps (this

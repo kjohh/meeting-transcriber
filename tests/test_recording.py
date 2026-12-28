@@ -299,7 +299,9 @@ for i in range(40):
         A._mic_buf.append(tone); A._sys_buf.append(tone / 2)
     time.sleep(0.02)
 A._append_line("said before the crash", meeting=s.meeting, start=1.0, end=2.0, source="mic")
-time.sleep(0.2)
+until = time.monotonic() + 20
+while s.track.seconds < 4 and time.monotonic() < until:     # a busy machine takes longer
+    time.sleep(0.02)
 print(s.meeting["id"], flush=True)
 time.sleep(60)
 """
