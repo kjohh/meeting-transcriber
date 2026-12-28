@@ -25,7 +25,7 @@ const mix = dt => { now = now.map((v, i) => v.map((x, j) => x + (target[i][j] - 
 
 /* bar: 0 the window's background, 1 the recorder strip, 2 the player's wave. */
 const VERTEX = 'attribute vec2 p;varying vec2 u;void main(){u=p*.5+.5;gl_Position=vec4(p,0,1);}';
-const FRAGMENT = `precision highp float;varying vec2 u;uniform vec2 r;uniform float t,bar,who,glow,grow,px,tall;uniform vec3 a,c0,c1,c2,c3,c4;uniform vec2 seg;
+const FRAGMENT = `precision highp float;varying vec2 u;uniform vec2 r;uniform float t,bar,who,glow,grow,px,tall,base,up;uniform vec3 a,c0,c1,c2,c3,c4;uniform vec2 seg;
 float H(vec2 p){p=fract(p*vec2(123.34,345.45));p+=dot(p,p+34.345);return fract(p.x*p.y);}
 float N(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(H(i),H(i+vec2(1,0)),f.x),mix(H(i+vec2(0,1)),H(i+vec2(1,1)),f.x),f.y);}
 vec3 G(vec2 p,float w){vec2 q=p+.55*vec2(N(p*1.1+vec2(sin(t*.13),cos(t*.11))*1.3)-.5,N(p*1.1+9.+vec2(cos(t*.12),sin(t*.10))*1.3)-.5);
@@ -34,10 +34,10 @@ vec3 G(vec2 p,float w){vec2 q=p+.55*vec2(N(p*1.1+vec2(sin(t*.13),cos(t*.11))*1.3
  return mix(mix(mix(mint,sky,x),mix(sky,peach,x*x),y*.7),mix(mix(lilac,pink,x),mix(sky,lilac,x),y),w);}
 void main(){
  if(bar<.5){vec2 p=vec2(u.x*r.x/r.y,u.y);vec3 c=G(p*1.15,smoothstep(.1,.95,u.x+.5*(N(p*1.2+t*.02)-.5)));float m=.50+.34*N(p*1.6+vec2(sin(t*.1),cos(t*.09)))+.22*glow;m*=mix(.45,1.,smoothstep(0.,.75,u.y));gl_FragColor=vec4(mix(vec3(1.),c,clamp(m,0.,1.)),1.);return;}
- if(bar<1.5){vec2 p=u*r/px;float cy=r.y*.5/px,mid=.5*(seg.x+seg.y),hw=max(.5*(seg.y-seg.x),1.),X=(p.x-mid)/(hw+34.),Y=(p.y-cy)/tall;
+ if(bar<1.5){vec2 p=u*r/px;float cy=base,mid=.5*(seg.x+seg.y),hw=max(.5*(seg.y-seg.x),1.),X=(p.x-mid)/(hw+34.),Y=(p.y-cy)/tall;
   /* 霧：離文字範圍越遠越淡，用高斯往外散，沒有任何邊界 */
   float br=1.+.10*(N(vec2(p.x*.010,t*.35))-.5)+.05*sin(t*.9),lv0=(a.x+a.y+a.z)/3.,rad=(27.+9.*lv0)*br*mix(.45,1.,grow);
-  float d=length(vec2((p.x-clamp(p.x,seg.x,seg.y))*.72,Y)),fog=.66*exp(-d*d/(rad*rad))*grow;
+  float d=length(vec2((p.x-clamp(p.x,seg.x,seg.y))*.72,(p.y-clamp(p.y,cy,cy+up))/tall)),fog=mix(.66,.84,smoothstep(0.,120.,up))*exp(-d*d/(rad*rad))*grow;
   float e=exp(-pow(abs(X),4.)*2.2),W=0.;vec3 C=vec3(0.);
   for(int i=0;i<3;i++){float k=float(i),lv=i==0?a.x:(i==1?a.y:a.z);
    float w=sin(X*(3.0+k*1.9)+k*2.)*cos(t*(1.1+k*.45)+k*2.)+.5*sin(X*(5.4+k*2.3)-k)*sin(t*(1.5+k*.5)+k)+.5*(N(vec2(X*2.4+k*7.,t*.5))-.5);
@@ -77,13 +77,13 @@ function canvas(kind) {
     const at = g.getAttribLocation(p, 'p');
     g.enableVertexAttribArray(at);
     g.vertexAttribPointer(at, 2, g.FLOAT, false, 0, 0);
-    u = Object.fromEntries(['r', 't', 'bar', 'who', 'glow', 'a', 'grow', 'px', 'tall', 'seg', 'c0', 'c1', 'c2', 'c3', 'c4']
+    u = Object.fromEntries(['r', 't', 'bar', 'who', 'glow', 'a', 'grow', 'px', 'tall', 'base', 'up', 'seg', 'c0', 'c1', 'c2', 'c3', 'c4']
       .map(n => [n, g.getUniformLocation(p, n)]));
   }
   build();
   c.addEventListener('webglcontextlost', e => e.preventDefault());
   c.addEventListener('webglcontextrestored', build);
-  return {c, draw({t, scale, bands = [0, 0, 0], who = 0, glow = 0, grow = 1, tall = 1, seg = [0, 1]}) {
+  return {c, draw({t, scale, bands = [0, 0, 0], who = 0, glow = 0, grow = 1, tall = 1, base = 0, up = 0, seg = [0, 1]}) {
     const w = Math.round(c.clientWidth * scale), h = Math.round(c.clientHeight * scale);
     if (!w || !h || g.isContextLost()) return;
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
@@ -97,6 +97,8 @@ function canvas(kind) {
     g.uniform1f(u.grow, grow);
     g.uniform1f(u.px, scale);
     g.uniform1f(u.tall, tall);
+    g.uniform1f(u.base, base);
+    g.uniform1f(u.up, up);
     g.uniform2f(u.seg, ...seg);
     now.forEach((v, i) => g.uniform3f(u['c' + i], ...v));
     g.drawArrays(g.TRIANGLES, 0, 3);

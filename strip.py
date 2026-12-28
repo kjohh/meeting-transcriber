@@ -18,7 +18,9 @@ from PyObjCTools import AppHelper
 
 log = logging.getLogger("mt")
 
-WIDTH, HEIGHT = 780, 220        # room for the haze to fade out in
+WIDTH, HEIGHT = 880, 320        # room for the conversation opened out, and for the haze to fade
+BASE = 110                      # from the bottom of the window to the middle of the row
+REACH = 280                     # from the bottom to the top of the open conversation
 BOTTOM_GAP = 40                 # from the Dock to the window, first time
 ELSEWHERE, OVER, DRAGGING = 1 / 10, 1 / 30, 1 / 60      # seconds between looks at the pointer
 
@@ -47,6 +49,7 @@ class _Strip(NSObject):
     def setup(self, url, on_moved, on_opened, origin):
         self.on_moved, self.on_opened = on_moved, on_opened
         self.origin = origin
+        self.high = None                # where it was before making room above
         self.area = (0, 0, WIDTH, HEIGHT)
         self.hover = False
         self.point = None
@@ -96,9 +99,16 @@ class _Strip(NSObject):
         elif kind == "drop":
             self.grab = None
             self.tick(OVER if self.hover else ELSEWHERE)
+            self.high = None
             o = self.window.frame().origin
             self.origin = [o.x, o.y]
             self.on_moved(self.origin)
+        elif kind == "unfold":
+            self.make_room()
+        elif kind == "fold":
+            if self.high is not None:
+                self.slide(self.high)
+                self.high = None
         elif kind == "open":
             self.on_opened()
 
@@ -138,14 +148,41 @@ class _Strip(NSObject):
     # ── showing ──
 
     @objc.python_method
+    def screen(self, x, y):
+        """The screen the row is on with the window at *x*, *y*, if any."""
+        middle = AppKit.NSMakePoint(x + WIDTH / 2, y + BASE)
+        for s in AppKit.NSScreen.screens():
+            if AppKit.NSPointInRect(middle, s.visibleFrame()):
+                return s
+        return None
+
+    @objc.python_method
+    def make_room(self):
+        """The conversation opens upwards: near the top of the screen the strip
+        moves down for it, and back when it folds."""
+        o = self.window.frame().origin
+        s = self.screen(o.x, o.y)
+        if s is None:
+            return
+        over = o.y + REACH - (s.visibleFrame().origin.y + s.visibleFrame().size.height)
+        if over > 0:
+            self.high = o
+            self.slide(AppKit.NSMakePoint(o.x, o.y - over))
+
+    @objc.python_method
+    def slide(self, origin):
+        AppKit.NSAnimationContext.beginGrouping()
+        AppKit.NSAnimationContext.currentContext().setDuration_(0.35)
+        self.window.animator().setFrame_display_(NSMakeRect(origin.x, origin.y, WIDTH, HEIGHT), True)
+        AppKit.NSAnimationContext.endGrouping()
+
+    @objc.python_method
     def place(self):
         """Where it was last time, if that is still on a screen."""
         if self.origin:
             x, y = self.origin
-            middle = AppKit.NSMakePoint(x + WIDTH / 2, y + HEIGHT / 2)
-            for s in AppKit.NSScreen.screens():
-                if AppKit.NSPointInRect(middle, s.visibleFrame()):
-                    return self.window.setFrameOrigin_(AppKit.NSMakePoint(x, y))
+            if self.screen(x, y) is not None:
+                return self.window.setFrameOrigin_(AppKit.NSMakePoint(x, y))
         s = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
         v = s.visibleFrame()
         self.window.setFrameOrigin_(AppKit.NSMakePoint(
