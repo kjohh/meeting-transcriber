@@ -16,7 +16,10 @@
 ## 檔案佈局
 
 ```
-app.py                                     ← Flask + pywebview entry，所有後端邏輯
+app.py                                     ← Flask + pywebview entry，錄音、轉錄、HTTP API
+meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
+meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
+speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 static/index.html                          ← 前端單檔（含 CSS / JS）
 setup.py                                   ← py2app 打包設定
 requirements.txt                           ← Python deps
@@ -27,6 +30,8 @@ scripts/sign-and-package.sh                ← 由內而外簽章 + hardened run
 entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風）/ ad-hoc 開發版多 disable-library-validation
 THIRD_PARTY_NOTICES.md                     ← 第三方授權（App 內「設定 → 關於」顯示）
 tests/test_pure.py                         ← 純函式 unittest：python3.13 -m unittest discover -s tests
+tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
+                                           ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
@@ -34,7 +39,8 @@ scripts/release.sh                         ← 檢查 dmg 已公證 → 傳到 R
 assets/icon.png                            ← 1024×1024 source icon
 assets/ggml-silero-v6.2.0.bin              ← 語音偵測模型（Silero VAD，0.9 MB，MIT，直接進 git）
 ~/Library/Logs/Meeting Transcriber/        ← app.log（rotating）+ whisper.log
-.draft.json                                ← 逐字稿自動存檔（同 .config.json 的目錄規則）
+meetings/<id>/                             ← 會議庫（同 .config.json 的目錄規則，source mode 已 gitignore）
+.draft.json                                ← 0.1.16 以前的自動存檔，啟動時搬進會議庫後刪除
 .config.json                               ← backend + onboarding flag 等設定（Groq 金鑰在鑰匙圈，不在這裡）（git-ignored，source mode 在 project root；bundle mode 在 ~/Library/Application Support/Meeting Transcriber/）
 .vocab.local                               ← 自訂詞彙（git-ignored，同上規則）
 .vocab.local.example                       ← 詞彙範本
@@ -150,13 +156,15 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 
 每段記的是「人開始講話」的時間：chunk 第一個 sample 的時間 + 第一個有人聲的 frame。不要用轉錄當下的 `now()`，那會晚一整段（最多 25 秒）再加上排隊時間。
 
+另外每段有 `start` / `end`：在這場錄音檔裡的秒數（暫停的時間不算）。位置由 `RecordingTrack.origin` 記，它是兩個 buffer 共同的最前端，所以**兩路每次都要切掉一樣多**；各切各的，每段會差一個 callback，越錄越歪。`clock` 記每次開始與繼續的時鐘時間，重新轉錄時用它把秒數換回幾點幾分。
+
 ### pywhispercpp 的參數會留到下一次呼叫
 
 `Model.transcribe()` 的參數會一直留著，而 `language` 預設是 `en`。所以 `_pool_transcribe` 每次都要明確傳 `language`（自動偵測傳 `"auto"`）跟 `initial_prompt`（沒有就傳空字串），漏傳會變成固定英文或沿用上一場的設定。
 
 ### EN→ZH 即時翻譯（opt-in）
 
-工具列「🌐 翻譯」toggle（預設關,存 config `translate`,可錄音中即時切 —— 純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_maybe_translate` → `_translate_text`（Groq chat,`TRANSLATE_MODEL`,system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。逐字稿轉成左右兩欄（左原文/右譯文,`_lines` 升級成 `list[dict]` 存 `ts/text/tr/tag`）。
+工具列「🌐 翻譯」toggle（預設關,存 config `translate`,可錄音中即時切 —— 純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_translate_lines`（一個 chunk 切成幾行也只送一次）→ `_maybe_translate` → `_translate_text`（Groq chat,`TRANSLATE_MODEL`,system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。逐字稿轉成左右兩欄（左原文/右譯文,`_lines` 升級成 `list[dict]` 存 `ts/text/tr/tag`）。
 
 關鍵限制:翻譯**一律走 Groq**(需金鑰),與 ASR backend 無關 —— 本機 ASR + 雲端翻譯仍會把文字上傳 Groq。Whisper 內建 translate 只能 X→英文,做不到英→中,所以走 LLM。延遲 = ASR + 翻譯,逐句非逐字。`_format_line` 統一 save/download 的雙語輸出格式。
 
@@ -174,9 +182,33 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 
 `decode_to_wav16k` 用 macOS 內建 `afconvert`（mp3/m4a/wav/aiff/flac/mp4/mov），失敗才找 ffmpeg（webm/ogg 等）。雲端且 ≤ 24 MB 直接傳原檔；其他情況切成約 10 分鐘一段（在最後 15 秒內最安靜的 100ms 切），逐段轉錄、帶上一段結尾當 prompt，時間戳是檔案內的位置（00:10:00）。
 
-### 逐字稿自動存檔 / 關閉確認
+上傳也會切成多行（講者停頓 1.5 秒或滿 25 秒），每行有 `start` / `end`。
 
-每新增或編輯一行就原子寫入 `.draft.json`；使用者儲存後標成 saved。啟動時有未儲存草稿就詢問恢復或捨棄。錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
+### 會議庫
+
+每次錄音或上傳都是一場會議，存在 `meetings/<id>/meeting.json`，每新增或編輯一行就原子寫入（0600）。
+
+- `_lines` 是「頁面上看到的」：上次 `/clear` 之後每一場的行接在一起。裡面放的是會議裡**同一個 dict**，所以從頁面或從 API 改都會改到同一行。`/clear` 只清頁面，不刪會議。
+- 正在用的會議由 `MeetingStore` 發同一個 dict（live），其他的從磁碟讀。讀改寫都在 `_library.lock` 裡；這把鎖會做磁碟 I/O，**不能在音訊 callback 或持有 `_buf_lock` 時拿**。
+- chunk 自己帶著所屬的會議，晚到的結果不會寫進下一場。
+- 舊的「草稿」變成會議上的 `unsaved` 標記：啟動時頁面照舊詢問要不要恢復，按捨棄只是拿掉標記。
+- 刪除一律移到垃圾桶。`MeetingStore` 只碰 `<root>/<id>/<固定檔名>`，root、id、檔名都會檢查；程式與測試都沒有遞迴刪除，不要加。
+- 錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
+
+### 保留錄音
+
+chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz 立體聲，左麥克風、右系統音），結束後用 `afconvert` 轉成 m4a（立體聲 48 kbps，1 小時約 18 MB），轉失敗就留 WAV。當機後檔頭的長度是舊的，啟動時依檔案大小修正再轉。設定 `audio_retention`：`keep`（預設）、`30d`（啟動時刪 30 天前的錄音，不動逐字稿）、`off`（不寫）。
+
+重新轉錄（`_retranscribe_meeting`）先收齊新的行，成功才換；換掉的那份連同使用者的修改存進 `versions/`，可以還原。本機轉錄只有一個 worker，錄音優先：有錄音在跑時，上傳與重新轉錄會等。
+
+### 誰在講話
+
+兩路音訊分開錄、混音後只轉錄一次（分開轉錄會讓 Groq 的每日次數加倍）。每段文字再對回兩路音訊，看當時是誰在講，換人就切成兩行，`source` 是 `mic` / `sys` / `""`。
+
+- **回音**：沒戴耳機時對方的聲音會從喇叭進麥克風。用波形的互相關（GCC-PHAT）判斷：同一個聲音會有尖峰（實測 6 以上，多半 10–12），兩個人同時講不會（5.7 以下）。有回音時估它的音量，麥克風要明顯更大聲才算有人在講。
+- **切點**：Whisper 常把一來一往併成一段，時間也不準，所以照兩邊講話長度的比例把字分過去，優先切在標點（`_deal`）。
+- 整塊判斷完才切：幻覺、迴圈的過濾看整個 chunk，不然單獨一句「OK.」會被當成幻覺丟掉。
+- **面對面開會**：系統音沒有人聲（`in_person: true`），大家都在麥克風上，`mic` 不等於「我」，介面不能標。系統音中途放棄後（`sys_lost_at`）的行 `source` 是空的。
 
 ### 金鑰驗證
 
@@ -212,6 +244,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### Flask 設定
 
+- `MT_DATA_DIR` 可以把設定、會議庫、log 全部指到別的資料夾，測試與試跑一律要設，不要碰到真的會議
 - 隨機 port（`MT_PORT` 可指定），threaded，daemon thread
 
 ### Build / 簽章流程
@@ -255,6 +288,6 @@ Services Agreement 明訂禁止用客戶 input 訓練。但音訊仍會經 Groq 
 - 整體 UI / branding rebrand — gradient / glow / motion，更 fancy 的視覺
 - 換 fancy 名字
 - LLM summary / action items
-- Speaker diarization
+- Speaker diarization（目前只分麥克風與系統音兩邊，分不出同一邊的不同人）
 - 匯出 docx
 - Chunk 參數 UI 化（CHUNK_DURATION / PAUSE_DURATION 等）
