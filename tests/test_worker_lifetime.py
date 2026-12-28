@@ -11,6 +11,8 @@ import sys
 import time
 import unittest
 
+import _env  # noqa: F401  (the child inherits its temporary data folder)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.path.join(ROOT, "build-cache", "ggml-small-q5_1.bin")
 

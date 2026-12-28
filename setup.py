@@ -75,6 +75,10 @@ OPTIONS = {
         "groq",
         "AVFoundation",
         "Security",
+        # Our own modules next to app.py (also found by the analyser).
+        "meeting_audio",
+        "meetings",
+        "speakers",
     ],
     # Packages listed here are extracted as plain directories instead of being
     # zipped into python313.zip. Required for any package shipping dylibs

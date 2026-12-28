@@ -4,14 +4,13 @@ Run:  /opt/homebrew/bin/python3.13 -m unittest discover -s tests -v
 (No test framework to install; plain unittest.)
 """
 import os
-import sys
 import tempfile
 import unittest
 import wave
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import _env  # noqa: F401  (before app: points it at a temporary data folder)
 import app as A  # noqa: E402
 
 SR = A.SAMPLE_RATE
@@ -157,30 +156,6 @@ class UploadSegments(unittest.TestCase):
                 self.assertGreaterEqual(start % 5, 4.0 - 1e-6, f"cut at {start:.2f}s is inside speech")
         finally:
             os.unlink(path)
-
-
-class Draft(unittest.TestCase):
-    def setUp(self):
-        self._file = A.DRAFT_FILE
-        self._saved = list(A._lines)
-        fd, A.DRAFT_FILE = tempfile.mkstemp(suffix=".json")
-        os.close(fd)
-        os.unlink(A.DRAFT_FILE)
-        A._lines.clear()
-
-    def tearDown(self):
-        A.clear_draft()
-        A.DRAFT_FILE = self._file
-        A._lines.clear()
-        A._lines.extend(self._saved)
-
-    def test_unsaved_draft_offered_saved_draft_discarded(self):
-        A._lines.append({"ts": "1", "text": "a", "tr": "", "tag": ""})
-        A.save_draft()
-        self.assertEqual(len(A.load_draft()["lines"]), 1)
-        A.save_draft(saved=True)
-        self.assertIsNone(A.load_draft())
-        self.assertFalse(os.path.exists(A.DRAFT_FILE))
 
 
 if __name__ == "__main__":

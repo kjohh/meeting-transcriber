@@ -15,7 +15,7 @@ from unittest import mock
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import _env  # noqa: F401  (before app: points it at a temporary data folder)
 import app as A  # noqa: E402
 
 SR = A.SAMPLE_RATE
@@ -123,7 +123,7 @@ class ChunkWorker(unittest.TestCase):
         got = []
         turn = np.concatenate([NONSTOP[: 4 * SR], silence(2)])
         mic = np.tile(turn, 10)[: seconds * SR]
-        with mock.patch.object(A, "_queue_chunk", lambda m, r, d, t: got.append((len(m) / SR, r))), \
+        with mock.patch.object(A, "_queue_chunk", lambda m, r, d, t, info: got.append((len(m) / SR, r))), \
                 mock.patch.object(A, "CHUNK_POLL", 0.001):
             A._sys_buf[:] = [silence(sys_left)] if sys_left else []
             A._mic_buf.clear()
@@ -164,7 +164,7 @@ class ChunkWorker(unittest.TestCase):
         # 60 s without a pause, appended while the worker is cutting.
         audio = np.resize(NONSTOP, 60 * SR)
         got = []
-        with mock.patch.object(A, "_queue_chunk", lambda m, r, d, t: got.append((m, r))), \
+        with mock.patch.object(A, "_queue_chunk", lambda m, r, d, t, info: got.append((m, r))), \
                 mock.patch.object(A, "_mix_buffers", lambda sa, ma: ma), \
                 mock.patch.object(A, "CHUNK_POLL", 0.001):
             A._sys_buf.clear()
@@ -204,7 +204,7 @@ class ChunkWorker(unittest.TestCase):
 
             with self.subTest(name), mock.patch.object(A, "_queue_chunk", queued), \
                     mock.patch.object(A, "_mix_buffers", mix), \
-                    mock.patch.object(A, "_flush_pending_audio", lambda: None), \
+                    mock.patch.object(A, "_flush_pending_audio", lambda *_: None), \
                     mock.patch.object(A, "_sys_buf", [silence(1)]), \
                     mock.patch.object(A, "_mic_buf", [mic]), \
                     mock.patch.object(A, "_recording", True), \
@@ -228,9 +228,10 @@ class TranscribeChunk(unittest.TestCase):
             mock.patch.object(A, "_backend", "local"),
             mock.patch.object(A, "_language", "en"),
             mock.patch.object(A, "_transcribe_local",
-                              lambda audio, prompt: self.sent.append(audio) or "We ship on Friday."),
+                              lambda audio, prompt: self.sent.append(audio)
+                              or A._whole("We ship on Friday.", len(audio) / SR)),
             mock.patch.object(A, "_append_line",
-                              lambda text, tr="", tag="", ts=None: self.lines.append((ts, text))),
+                              lambda text, ts=None, **_: self.lines.append((ts, text))),
             mock.patch.object(A, "_prompt_chain", []),
         ):
             p.start()
@@ -280,7 +281,7 @@ class LocalDecodeParameters(unittest.TestCase):
             params = model.get_params()
         self.assertIn(params["language"], ("", "auto"))  # both mean "detect"
         self.assertFalse(params["initial_prompt"])
-        self.assertIn("country", text.lower())
+        self.assertIn("country", " ".join(t for *_, t in text).lower())
 
 
 if __name__ == "__main__":
