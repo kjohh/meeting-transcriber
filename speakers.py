@@ -42,6 +42,7 @@ ECHO_MEMORY = 6                 # blocks an estimate stays usable without new ev
 MIN_TALK = 0.25                 # s. Less than this of the other source inside a
                                 # segment is a cough or a detector blip
 MIN_SHARE = 0.15                # …and so is less than this share of its speech
+CUT_COST = 0.15                 # price of a cut inside a clause, as a share of the text
 MIN_TURN = 0.4                  # s of talk that make a turn, when cutting between words
 
 SpeechFn = Callable[[np.ndarray], np.ndarray]
@@ -214,6 +215,7 @@ class Segment:
     source: str = UNKNOWN
 
 
+_CLAUSE_END = frozenset("。.!?！？,，、;；")
 _CJK = re.compile(r"[一-鿿぀-ヿ]")
 # A "." or "," inside a number ("3.5", "1,000") doesn't end a clause.
 _CLAUSES = re.compile(r".*?(?:[。!?！？，、;；]|[.,](?!\d))+\s*|.+$", re.S)
@@ -280,21 +282,60 @@ def _merge(parts: list[Segment]) -> list[Segment]:
     return runs
 
 
-def _split(seg: Segment, act: Activity) -> list[Segment]:
-    """Cut a segment in which both sides talk: at punctuation, and inside a
-    clause only when it plainly holds two turns (the decoder sometimes leaves
-    all punctuation out)."""
+def _deal(seg: Segment, turns: list[tuple[float, str]], act: Activity) -> list[Segment]:
+    """Deal the words of a segment out to its turns, in order, so that each
+    turn gets about the share of the text that it has of the talking. Cutting
+    inside a clause costs extra, so cuts land on punctuation unless there is
+    none; a turn may also stay empty (not everything said gets transcribed, and
+    the segment may reach a little into the next person's turn)."""
+    words = _WORDS.findall(seg.text)
+    n = len(words)
+    at = np.concatenate([[0], np.cumsum([_weight(w) for w in words])]).astype(float)
+    at /= at[-1]
+    cut = np.array([0.0] + [0.0 if w.strip()[-1:] in _CLAUSE_END else CUT_COST for w in words])
+    ends = [t for t, _ in turns[1:]] + [seg.end]
+    talk = np.array([act.talk(t, e)[0 if who == MIC else 1] for (t, who), e in zip(turns, ends)])
+    talk /= talk.sum() or 1.0
+
+    # cost[last][i]: cheapest way to have placed the first i words, the most
+    # recent of them with *last*. back[...] remembers how.
+    length = at[None, :] - at[:, None]                       # [from, to]
+    valid = length > 0
+    cost = {who: np.full(n + 1, np.inf) for who in (UNKNOWN, MIC, SYS)}
+    cost[UNKNOWN][0] = 0.0
+    back: list[dict] = []
+    for (_, who), share in zip(turns, talk):
+        new, step = {}, {}
+        for last, c in cost.items():                         # leave this turn empty
+            new[last], step[last] = c + share, [(last, i) for i in range(n + 1)]
+        for last, c in cost.items():
+            change = cut if last not in (UNKNOWN, who) else 0.0
+            total = np.where(valid, (c + change)[:, None] + np.abs(length - share), np.inf)
+            best = np.argmin(total, axis=0)
+            for i in np.flatnonzero(total[best, np.arange(n + 1)] < new[who]):
+                new[who][i], step[who][i] = total[best[i], i], (last, int(best[i]))
+        cost = new
+        back.append(step)
+    last, i = min((MIC, SYS), key=lambda who: cost[who][n]), n
     out: list[Segment] = []
-    for c in _place(seg, _CLAUSES.findall(seg.text), act):
-        c.source, mixed = _source(act, c.start, c.end)
-        turns = _turns(act, c.start, c.end) if mixed else []
-        if len(turns) < 2:
-            out.append(c)
-            continue
-        for w in _place(c, _WORDS.findall(c.text), act):
-            w.source = next((who for t, who in reversed(turns) if t <= w.start + 2 * FRAME_S), turns[0][1])
-            out.append(w)
-    return _merge(out)
+    for j in range(len(turns) - 1, -1, -1):
+        prev, h = back[j][last][i]
+        if h < i:
+            out.append(Segment(turns[j][0], ends[j], "".join(words[h:i]), last))
+        last, i = prev, h
+    return _merge(out[::-1])
+
+
+def _split(seg: Segment, act: Activity) -> list[Segment]:
+    """Cut a segment in which both sides talk: where the turns change, or, if
+    they talk over each other, clause by clause to whoever is louder."""
+    turns = _turns(act, seg.start, seg.end)
+    if len(turns) > 1:
+        return _deal(seg, turns, act)
+    clauses = _place(seg, _CLAUSES.findall(seg.text), act)
+    for c in clauses:
+        c.source, _ = _source(act, c.start, c.end)
+    return _merge(clauses)
 
 
 def label(segments: Sequence[Segment], act: Activity) -> list[Segment]:
