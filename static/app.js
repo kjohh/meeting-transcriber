@@ -35,7 +35,7 @@ const S = {
   rec: null,                            // {id, paused, banked, since} while recording
   starting: false,
   lang: 'zh', backend: 'local', tr: false, vocab: '', hasKey: false,
-  cloudModel: '', zhModel: 'breeze-q8', format: 'txt', keep: 'keep', palette: 'mist',
+  cloudModel: '', zhModel: 'breeze-q8', format: 'txt', show: 'notch', keep: 'keep', palette: 'mist',
   models: {}, download: null, usage: null, version: '',
   re: {active: false}, upload: null, versions: 0, doing: null,
   exp: {translation: true, details: false}, bars: {},
@@ -433,6 +433,7 @@ function show(v) {
   drawPick();
 }
 const SELECTS = {
+  sShow: ['show', v => post('/strip', {mode: v})],
   sKeep: ['keep', v => post('/audio_retention', {audio_retention: v})],
   sZh: ['zhModel', async v => { const d = await post('/zh_model', {model: v}); if (d?.models) S.models = d.models; wantModel(); return d; }],
   sCl: ['cloudModel', v => post('/cloud_model', {model: v})],
@@ -448,7 +449,7 @@ function drawSettings() {
   $('#prefs').innerHTML = `<div class="top"><div><div class="title">${tx('set')}</div><p class="lead">${tx('sLead')}</p></div><button class="btn" data-a="meeting">${tx('done')}</button></div><div class="pbody"><div>
 <h3>${tx('sLook')}</h3><div class="row"><div>${tx('sPal')}<div class="pal" role="group" aria-label="${tx('sPal')}">${Object.entries(Aurora.PALETTES).map(([k, c]) => `<button data-pal="${k}" aria-pressed="${k === S.palette}"><i style="background:conic-gradient(from 210deg,${[...c, c[0]].join(',')})"></i>${PALETTE_NAMES[LANG][k]}</button>`).join('')}</div></div></div>
 <div class="row"><div>${tx('sUi')}</div><div class="seg" id="lang"><i></i><button data-lang="zh" aria-pressed="${LANG === 'zh'}">中文</button><button data-lang="en" aria-pressed="${LANG === 'en'}">English</button></div></div>
-<h3>${tx('sRec')}</h3>${pick('sKeep', 'sKeepH', 'keep')}
+<h3>${tx('sRec')}</h3>${pick('sShow', 'sShowH', 'show')}${pick('sKeep', 'sKeepH', 'keep')}
 <h3>${tx('sTrans')}</h3>${pick('sZh', 'sZhH', 'zhm')}${pick('sCl', 'sClH', 'clm')}
 <div class="row"><div>${tx('sKey')}<small>${tx('sKeyH')}　<a href="https://console.groq.com/keys" target="_blank">${tx('keyGet')}</a></small>${keyHTML()}</div></div>
 <h3>${tx('sModels')}</h3><div id="models">${modelsHTML()}</div>
@@ -756,7 +757,7 @@ let first = true;
 const ON = {
   async init(d) {
     Object.assign(S, {hasKey: !!d.has_key, lang: d.language === 'zh-en' ? 'auto' : d.language, backend: d.backend, tr: d.translate, cloudModel: d.cloud_model, zhModel: d.zh_model,
-      format: d.export_format, keep: d.audio_retention, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette});
+      format: d.export_format, show: d.strip.mode, keep: d.audio_retention, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette});
     if (d.update) S.bars.update = d.update;
     if (d.recording) recState(d, d.meeting); else if (S.rec) S.rec = null;
     Aurora.palette(d.look.palette);
@@ -802,6 +803,7 @@ const ON = {
   level: voice.hear,
   mic_test_level: v => { const e = $('#meter i'); if (e) e.style.transform = `scaleX(${v})`; },
   look,
+  strip: d => { S.show = d.mode; const e = $('[data-s=sShow]'); if (e) e.value = d.mode; },
   translate: on => { S.tr = on; drawQuick(); },
   translate_usage: u => { S.usage = u; drawQuick(); },
   has_key: on => { S.hasKey = !!on; },

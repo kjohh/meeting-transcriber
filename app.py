@@ -858,6 +858,31 @@ def load_look() -> dict:
             "lang": lang if lang in UI_LANGS else UI_LANGS[0]}
 
 
+# What a meeting shows while it records, as it was last used:
+#   mode      "notch" around the notch, "time" the clock alone, "caption" the
+#             latest sentence. A screen without a notch turns "notch" into "time".
+#   captions  the notch shows captions; rows: how many lines of them, 1 to 5
+#   talk      the caption strip is opened out into the conversation
+STRIP_MODES = ("notch", "time", "caption")
+STRIP_ROWS = 5
+
+
+def _strip_ok(name: str, value) -> bool:
+    if name == "mode":
+        return value in STRIP_MODES
+    if name == "rows":
+        return type(value) is int and 1 <= value <= STRIP_ROWS
+    return name in ("captions", "talk") and isinstance(value, bool)
+
+
+def load_strip() -> dict:
+    saved = _read_config().get("strip")
+    look = {"mode": "notch", "rows": 1, "captions": False, "talk": False}
+    if isinstance(saved, dict):
+        look.update({k: v for k, v in saved.items() if _strip_ok(k, v)})
+    return look
+
+
 def load_cloud_model() -> str:
     """Groq model for the LIVE cloud path. Default = turbo (its speed helps the
     serial chunk display); a user on hard bilingual meetings can opt into the
@@ -1746,7 +1771,7 @@ def events():
     def generate():
         try:
             # send initial state on connect
-            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'look':load_look(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
+            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
             while True:
                 try:
                     event = q.get(timeout=25)
@@ -2630,6 +2655,18 @@ def route_audio_retention():
             return jsonify({"ok": False, "error": "bad value"}), 400
         save_audio_retention(value)
     return jsonify({"ok": True, "audio_retention": load_audio_retention()})
+
+
+@app.route("/strip", methods=["POST"])
+def route_strip_look():
+    """How the strip shows itself; it reports every change the user makes."""
+    data = request.get_json(silent=True) or {}
+    if not data or not all(_strip_ok(k, v) for k, v in data.items()):
+        return jsonify({"ok": False, "error": "bad value"}), 400
+    look = {**load_strip(), **data}
+    _save_setting("strip", look)
+    _broadcast("strip", look)
+    return jsonify({"ok": True, **look})
 
 
 @app.route("/look", methods=["POST"])

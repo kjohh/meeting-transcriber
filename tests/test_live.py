@@ -165,6 +165,19 @@ class Look(AppCase):
         self.assertEqual(A.load_look(), {"palette": "mono", "lang": "en"})
         self.assertEqual(self.sent("look")[-1], {"palette": "mono", "lang": "en"})
 
+    def test_the_strip_comes_back_as_it_was_left(self):
+        self.assertEqual(A.load_strip(), {"mode": "notch", "rows": 1, "captions": False, "talk": False})
+        self.post("/strip", captions=True)
+        self.post("/strip", rows=4)
+        self.post("/strip", mode="time")
+        left = {"mode": "time", "rows": 4, "captions": True, "talk": False}
+        self.assertEqual(A.load_strip(), left)
+        self.assertEqual(self.sent("strip")[-1], left)
+        for bad in ({"mode": "wall"}, {"rows": 0}, {"rows": 6}, {"rows": True}, {"captions": 1}, {"size": 3}, {}):
+            self.post("/strip", 400, **bad)
+        A._save_setting("strip", {"mode": "wall", "rows": 2})      # from another version
+        self.assertEqual(A.load_strip(), {"mode": "notch", "rows": 2, "captions": False, "talk": False})
+
     def test_unknown_values_change_nothing(self):
         self.post("/look", 400, palette="neon")
         self.post("/look", 400, lang="fr")

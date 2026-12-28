@@ -21,7 +21,7 @@ meetings.py                                ← 會議庫：每場一個資料夾
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
-strip.py                                   ← 開會時浮在畫面上的那一條：原生視窗（NSPanel + WKWebView）
+strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
 static/index.html、app.css、app.js         ← 主視窗
 static/strip.html                          ← 那一條的頁面
 static/aurora.js                           ← 兩個視窗共用：配色、WebGL 漸層與聲波
@@ -77,6 +77,8 @@ coreaudio_tap ─────┘                                                
 - **兩個視窗只出現一個**：開始錄音時主視窗淡出，再用 `NSApp.hide_` 收起（跟 ⌘H 一樣，焦點回到會議，Dock 和 ⌘Tab 叫得回來），那一條設 `canHide = False` 所以留著。規則只有一條：錄音中而且主視窗不在，才顯示那一條（`app.py` 的 `_which_window()`）。例外：沒有系統音權限時主視窗不收，因為警示和「打開系統設定」在上面。錄音期間持有 `NSProcessInfo` activity，免得收起的 App 被 App Nap 拖慢。
 - **沒有標題列**（`mainwindow.py`）：pywebview 會把標題列塗成灰色，而頁面延伸到頂之後，那一塊的點擊全被 WKWebView 收走，macOS 不會開始拖動。所以灰色要自己清掉，拖動由頁面判斷（`app.js` 的 `empty()`：空白處按住移動 3px 以上）再交給 `performWindowDragWithEvent_`。空的 NSToolbar 只是為了把紅綠燈往內移，全螢幕時要藏起來。新增的可點元件如果不是 button、input 這類，要加進 `empty()` 的排除清單。
 - **那一條為什麼不用 pywebview 開**：它要蓋在全螢幕的會議上、點它不能把 App 叫到前面、沒畫東西的地方要讓點擊穿過去。非作用中 App 的 WKWebView 收不到 hover，所以由原生 timer 比對滑鼠位置，再呼叫頁面的 `hover()` 和 `point()`；按鈕的滑過樣式寫在 `.over`，寫 `:hover` 不會生效。頁面用 `{kind: 'area'}` 回報哪一塊算是那一條。
+- **三種顯示方式**（`strip.html` 的 `style` 是使用者最後用的，`now` 是這個螢幕上實際的樣子）：`notch` 貼瀏海（預設）、`time` 只有時間、`caption` 字幕。改了就 `POST /strip` 存起來，下次一樣；設定頁改的走 SSE `strip` 過來。沒有瀏海的螢幕，`notch` 會變成 `time`，但設定不動，接回來就恢復。三種共用一個視窗：頁面送 `{kind: 'place', notch}`，`strip.py` 才搬視窗；`#one` 和 `#log` 也是搬過去共用，不要做兩份。
+- **瀏海**：視窗上緣貼齊螢幕上緣、中線對瀏海中線，尺寸由 `NSScreen` 的 `safeAreaInsets` 和 `auxiliaryTop*Area` 算。`shape()` 自己算寬高，因為要同時告訴 `strip.py` 哪裡算滑到。拖到離上緣 56px 內吸上去、從瀏海往下拉 60px 拿下來，都不用放開滑鼠；字幕下緣可以拉，1 到 5 行。拖曳、拉高的滑鼠位置都由原生 timer 給，不要改用頁面的 pointermove。子元素設了 `visibility: visible` 會蓋過外層的 hidden，所以裡面的規則都要帶 `.notch`。
 - **展開對話**：那一條往上長高約 4 行、可以往回捲，沒有外框，用同一片霧（shader 的 `up`）。視窗固定 880×320，那一列的中線永遠離底邊 110px（`strip.py` 的 `BASE` 和 `strip.html` 的 `BASE` 要一致）。靠近螢幕上緣時展開會先往下讓位，收起再回去。
 - **聲波**：`_bands` 每 100ms 算三個頻段（0 到 1），走 SSE `level`。播放錄音時的波是照文字時間模擬的，不是分析音檔。
 - **漸層**：一個 fragment shader。背景每秒約 12 格、視窗不在前面就停；那一條只在顯示時畫。淡色用高斯往外散，不要加 blur 或遮罩（會切出直邊）；沒聲音時波要淡掉，不要壓成一條線。
