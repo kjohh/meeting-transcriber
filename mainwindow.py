@@ -6,19 +6,27 @@ gets every click up there, so macOS never starts a drag. The page says when one
 begins (see empty() in static/app.js) and macOS does the moving, which keeps
 snapping, tiling and other Spaces working.
 
+While recording, the window gets out of the way: tuck() hides the app the way
+⌘H does, so focus returns to the call and the Dock or ⌘Tab brings it back. The
+recorder strip (strip.py) is on screen exactly while the window is not.
+
 Everything here runs on the main thread.
 """
 import AppKit
 import objc
 from Foundation import NSNotificationCenter, NSObject, NSUserDefaults
 
+FADE = 0.22             # seconds
+
 _chrome = None
 
 
 class _Chrome(NSObject):
     @objc.python_method
-    def setup(self, window):
+    def setup(self, window, on_away):
         self.window = window
+        self.on_away = on_away          # called when the window goes away or comes back
+        self.tucking = False
         self.press = None               # the last mouse-down, which a drag has to start from
         w = window
         frame = w.frame()
@@ -40,6 +48,11 @@ class _Chrome(NSObject):
             self, b"fullScreen:", AppKit.NSWindowWillEnterFullScreenNotification, w)
         center.addObserver_selector_name_object_(
             self, b"windowed:", AppKit.NSWindowDidExitFullScreenNotification, w)
+        for name, of in ((AppKit.NSApplicationDidHideNotification, None),
+                         (AppKit.NSApplicationDidUnhideNotification, None),
+                         (AppKit.NSWindowDidMiniaturizeNotification, w),
+                         (AppKit.NSWindowDidDeminiaturizeNotification, w)):
+            center.addObserver_selector_name_object_(self, b"moved:", name, of)
         self.monitor = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
             AppKit.NSEventMaskLeftMouseDown, self.pressed)
         return self
@@ -55,6 +68,57 @@ class _Chrome(NSObject):
 
     def windowed_(self, _note):
         self.window.toolbar().setVisible_(True)
+        if self.tucking:
+            self.tuck()
+
+    # ── out of the way and back ──
+
+    @objc.python_method
+    def away(self):
+        return bool(AppKit.NSApp.isHidden() or self.window.isMiniaturized())
+
+    def moved_(self, _note):
+        self.tucking = False
+        if AppKit.NSApp.isHidden():
+            self.window.setAlphaValue_(0.0)     # it fades in when it returns
+        else:
+            self.fade(1.0)
+        if self.on_away is not None:
+            self.on_away(self.away())
+
+    @objc.python_method
+    def fade(self, alpha):
+        AppKit.NSAnimationContext.beginGrouping()
+        AppKit.NSAnimationContext.currentContext().setDuration_(FADE)
+        self.window.animator().setAlphaValue_(alpha)
+        AppKit.NSAnimationContext.endGrouping()
+
+    @objc.python_method
+    def tuck(self):
+        if self.away():
+            return
+        self.tucking = True
+        if self.window.styleMask() & AppKit.NSWindowStyleMaskFullScreen:
+            self.window.toggleFullScreen_(None)     # windowed_ carries on
+            return
+        self.fade(0.0)
+        # Not the animation's completion handler: with the display asleep
+        # animations stand still and the window would never go.
+        self.performSelector_withObject_afterDelay_(b"faded:", None, FADE)
+
+    def faded_(self, _):
+        if self.tucking:
+            AppKit.NSApp.hide_(None)
+
+    @objc.python_method
+    def back(self):
+        self.tucking = False
+        if self.window.isMiniaturized():
+            self.window.deminiaturize_(None)
+        AppKit.NSApp.unhide_(None)
+        AppKit.NSApp.activateIgnoringOtherApps_(True)
+        self.window.makeKeyAndOrderFront_(None)
+        self.fade(1.0)
 
     @objc.python_method
     def drag(self):
@@ -73,9 +137,9 @@ class _Chrome(NSObject):
             self.window.performZoom_(None)
 
 
-def dress(window):
+def dress(window, on_away=None):
     global _chrome
-    _chrome = _Chrome.alloc().init().setup(window)
+    _chrome = _Chrome.alloc().init().setup(window, on_away)
 
 
 def drag():
@@ -86,3 +150,17 @@ def drag():
 def double_click():
     if _chrome is not None:
         _chrome.double_click()
+
+
+def tuck():
+    if _chrome is not None:
+        _chrome.tuck()
+
+
+def back():
+    if _chrome is not None:
+        _chrome.back()
+
+
+def away():
+    return _chrome is not None and _chrome.away()

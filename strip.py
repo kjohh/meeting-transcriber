@@ -20,6 +20,7 @@ log = logging.getLogger("mt")
 
 WIDTH, HEIGHT = 780, 220        # room for the haze to fade out in
 BOTTOM_GAP = 40                 # from the Dock to the window, first time
+ELSEWHERE, OVER, DRAGGING = 1 / 10, 1 / 30, 1 / 60      # seconds between looks at the pointer
 
 _strip = None
 
@@ -39,8 +40,8 @@ class _View(WebKit.WKWebView):
 
 class _Strip(NSObject):
     """Owns the panel. The page says which part of the window is the strip
-    ({area: [x, y, w, h]}); a timer compares that with the pointer, since a web
-    view in an inactive app gets no hover events."""
+    ({area: [x, y, w, h]}); a timer compares that with the pointer and tells the
+    page where it is, since a web view in an inactive app gets no hover events."""
 
     @objc.python_method
     def setup(self, url, on_moved, on_opened, origin):
@@ -48,6 +49,7 @@ class _Strip(NSObject):
         self.origin = origin
         self.area = (0, 0, WIDTH, HEIGHT)
         self.hover = False
+        self.point = None
         self.grab = None
         self.timer = None
         self.shown = False
@@ -60,6 +62,7 @@ class _Strip(NSObject):
         w.setLevel_(AppKit.NSStatusWindowLevel)
         w.setHidesOnDeactivate_(False)
         w.setReleasedWhenClosed_(False)
+        w.setCanHide_(False)                    # it is there while the app is hidden
         w.setIgnoresMouseEvents_(True)
         w.setCollectionBehavior_(AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
                                  | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -89,10 +92,10 @@ class _Strip(NSObject):
         elif kind == "grab":
             p, f = AppKit.NSEvent.mouseLocation(), self.window.frame()
             self.grab = (p.x - f.origin.x, p.y - f.origin.y)
-            self.tick(fast=True)
+            self.tick(DRAGGING)
         elif kind == "drop":
             self.grab = None
-            self.tick(fast=False)
+            self.tick(OVER if self.hover else ELSEWHERE)
             o = self.window.frame().origin
             self.origin = [o.x, o.y]
             self.on_moved(self.origin)
@@ -102,12 +105,13 @@ class _Strip(NSObject):
     # ── pointer ──
 
     @objc.python_method
-    def tick(self, fast):
-        """10 times a second is enough for hover; dragging follows the screen."""
+    def tick(self, every):
+        """Slow while the pointer is elsewhere, quick over the buttons, and every
+        frame while dragging."""
         if self.timer is not None:
             self.timer.invalidate()
         self.timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
-            1 / 60 if fast else 0.1, self, b"pointer:", None, True)
+            every, self, b"pointer:", None, True)
         AppKit.NSRunLoop.mainRunLoop().addTimer_forMode_(self.timer, AppKit.NSRunLoopCommonModes)
 
     def pointer_(self, _timer):
@@ -120,12 +124,16 @@ class _Strip(NSObject):
             return
         f = self.window.frame()
         x, y, w, h = self.area
-        inside = (x <= p.x - f.origin.x <= x + w
-                  and y <= HEIGHT - (p.y - f.origin.y) <= y + h)
+        at = (round(p.x - f.origin.x), round(HEIGHT - (p.y - f.origin.y)))
+        inside = x <= at[0] <= x + w and y <= at[1] <= y + h
         if inside != self.hover:
             self.hover = inside
             self.window.setIgnoresMouseEvents_(not inside)
             self.js(f"hover({'true' if inside else 'false'})")
+            self.tick(OVER if inside else ELSEWHERE)
+        if inside and at != self.point:
+            self.js(f"point({at[0]}, {at[1]})")
+        self.point = at if inside else None
 
     # ── showing ──
 
@@ -150,7 +158,7 @@ class _Strip(NSObject):
         self.shown = True
         self.place()
         self.window.orderFrontRegardless()      # without activating this app
-        self.tick(fast=False)
+        self.tick(ELSEWHERE)
         self.js("appear()")
 
     @objc.python_method
@@ -167,7 +175,7 @@ class _Strip(NSObject):
         if self.timer is not None:
             self.timer.invalidate()
             self.timer = None
-        self.hover, self.grab = False, None
+        self.hover, self.grab, self.point = False, None, None
         self.window.setIgnoresMouseEvents_(True)
         self.window.orderOut_(None)
 

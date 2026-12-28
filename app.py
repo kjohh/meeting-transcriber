@@ -335,7 +335,7 @@ _transcribe_consumer_thread: Optional[threading.Thread] = None
 _mic_test_stream = None  # separate stream used by onboarding mic preview
 _main_window = None      # pywebview window; set in __main__
 _on_language = None      # called with the new interface language; set in __main__
-_on_recording = None     # called with True / False: shows the strip; set in __main__
+_on_recording = None     # called with True / False (and whether the window may go); set in __main__
 
 
 def _set_quit_guard(on: bool):
@@ -1922,7 +1922,9 @@ def route_start():
 
         _broadcast("state", {"recording": True, "paused": False})
         if _on_recording is not None:
-            _on_recording(True)
+            # Without the other side's audio the window stays: it says so and
+            # has the button to System Settings.
+            _on_recording(True, tuck=sys_perm != "denied")
         _set_quit_guard(True)
         _set_status("正在連接電腦音訊…")
         if sys_perm == "denied":
@@ -4415,6 +4417,12 @@ if __name__ == "__main__":
             import mainwindow
             AppHelper.callAfter(mainwindow.double_click)
 
+        def tuck_away(self):
+            """Back to only the recorder strip."""
+            from PyObjCTools import AppHelper
+            import mainwindow
+            AppHelper.callAfter(mainwindow.tuck)
+
         def reveal_logs(self):
             """Show the log folder in Finder (Settings → 顯示記錄檔)."""
             os.makedirs(LOG_DIR, exist_ok=True)
@@ -4558,27 +4566,50 @@ if __name__ == "__main__":
     import mainwindow
 
     def _dress():
-        mainwindow.dress(window.native)
+        mainwindow.dress(window.native, on_away=lambda _away: _which_window())
     window.events.before_show += _dress
 
-    # The bar that floats over the call while recording.
+    # The bar that floats over the call while recording. It is there exactly
+    # while the window is not. All of this runs on the main thread.
     import strip
+    recording_now = {"on": False, "activity": None}
+
+    def _which_window():
+        strip.show(recording_now["on"] and mainwindow.away())
+
+    def _recording_changed(on, tuck=True):
+        from PyObjCTools import AppHelper
+        from Foundation import NSActivityUserInitiated, NSProcessInfo
+
+        def _do():
+            recording_now["on"] = on
+            info = NSProcessInfo.processInfo()
+            if on and recording_now["activity"] is None:
+                # A hidden app gets slowed down (App Nap); not this one now.
+                recording_now["activity"] = info.beginActivityWithOptions_reason_(
+                    NSActivityUserInitiated, "Recording a meeting")
+            elif not on and recording_now["activity"] is not None:
+                info.endActivity_(recording_now["activity"])
+                recording_now["activity"] = None
+            if on and tuck:
+                mainwindow.tuck()
+            _which_window()
+        AppHelper.callAfter(_do)
 
     def _front():
         from PyObjCTools import AppHelper
-        import AppKit
+        AppHelper.callAfter(mainwindow.back)
 
-        def _do():
-            AppKit.NSApp.activateIgnoringOtherApps_(True)
-            if window.native is not None:
-                window.native.makeKeyAndOrderFront_(None)
-        AppHelper.callAfter(_do)
+    def _before_quit():
+        if window.confirm_close:
+            _front()            # the question belongs to a window one can see
+    window.events.closing += _before_quit
 
     def _show_strip():
         strip.create(f"http://localhost:{PORT}/strip?t={SESSION_TOKEN}",
                      on_moved=lambda origin: _save_setting("strip_origin", origin),
                      on_opened=_front, origin=_read_config().get("strip_origin"))
-    _on_recording = strip.show
+    _on_recording = _recording_changed
 
     # ── Native menus + keyboard shortcuts ──
     # pywebview's MenuAction has no shortcut support, so the key equivalents

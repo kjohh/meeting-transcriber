@@ -5,7 +5,7 @@ const TEXT = {
 zh: {
   rec: '開始錄音', recording: '錄音中', imp: '匯入', impA: '匯入錄音檔', find: '搜尋會議內容', set: '設定', exp: '匯出', more: '這場會議的其他動作',
   menuL: '會議清單', title: '會議名稱', play: '播放', pause: '暫停', resume: '繼續', end: '結束', seek: '播放位置', undo: '復原', cancel: '取消', close: '關閉', ok: '好',
-  me: '我', them: '對方', wait: '有人說話就會出現在這裡', paused: '暫停中', wrap: '正在收尾',
+  me: '我', them: '對方', wait: '有人說話就會出現在這裡', paused: '暫停中', wrap: '正在收尾', script: '逐字稿', tuck: '縮成字幕條',
 
   qLang: '語言', qBe: '轉錄', qTr: '翻成中文', trOn: '開', qVoc: '詞彙', on: '開', off: '關',
   lzh: '中文', lzhS: '夾雜英文也可以', len: '英文', lenS: '只聽英文', lauto: '自動', lautoS: '其他語言，或不確定會講什麼',
@@ -42,7 +42,7 @@ zh: {
   sFmt: '匯出格式', sFmtH: '儲存檔案時的預設', fmt: {txt: '純文字（.txt）', md: 'Markdown（.md）'},
   sHelp: '說明', hGuide: '重新看引導', hLogs: '顯示記錄檔', hNotices: '第三方授權',
 
-  bSys: '錄不到電腦的聲音，現在只錄麥克風。對方說的話不會進逐字稿。', bSysB: '打開系統設定', bQueue: n => `還有 ${n} 段等著轉錄，會慢一點出現`, bUpdate: v => `有新版本 ${v}`, bUpdateB: '前往下載',
+  bSys: '錄不到電腦的聲音，現在只錄麥克風。對方說的話不會進逐字稿。', bSysS: '錄不到電腦的聲音，只錄到麥克風', bSysB: '打開系統設定', bQueue: n => `還有 ${n} 段等著轉錄，會慢一點出現`, bUpdate: v => `有新版本 ${v}`, bUpdateB: '前往下載',
 
   obOf: (a, b) => `第 ${a} 步，共 ${b} 步`, obNext: '下一步', obPrev: '上一步', obGo: '開始使用',
   ob1: '歡迎', ob1P: 'Meeting Transcriber 會同時錄你的麥克風和電腦播放的聲音，即時轉成逐字稿。線上、現場、混合會議都能用。', ob1Q: '接下來幾步完成設定。',
@@ -50,13 +50,13 @@ zh: {
   pSys: '電腦的聲音', pSysS: '錄到線上會議裡對方說的話。只錄聲音，不會讀取畫面。', pMic: '麥克風', pMicS: '錄到你說的話，或現場會議。', pOn: '已開啟', pGo: '開啟', pSet: '打開系統設定',
   pSysNo: '「系統音訊錄製」是關閉的。請打開系統設定，在「螢幕與系統錄音」開啟 Meeting Transcriber。', pMicNo: '麥克風是關閉的。請到系統設定的「隱私權與安全性」開啟 Meeting Transcriber。', pAsk: '請在 macOS 跳出的視窗按「允許」', pBoth: '兩個權限都開好了',
   ob3: '選擇轉錄方式', ob3P: '之後隨時可以在「開始錄音」下面換。', obL: '本機', obLS: '聲音不會上傳，適合敏感會議。裝好就能用，更準的中文模型（1.5 GB）會在背景下載。', obC: '雲端', obCS: '速度最快。聲音會傳到 Groq 處理，要有網路和免費金鑰。',
-  ob4: '設定完成', ob4P: '按「開始錄音」錄第一場會議。開會時畫面上會有一條小小的字幕，可以拖到任何地方，滑過去就能暫停或結束。',
+  ob4: '設定完成', ob4P: '按「開始錄音」錄第一場會議。開始後視窗會收起來，只留一條小小的字幕，可以拖到任何地方。滑過去就能暫停、結束，或打開逐字稿。',
   loc: '請先把 App 移到「應用程式」', locP: 'App 現在是從「下載項目」直接打開的，macOS 會把它放在暫時的位置，權限可能無法生效。', locS: ['結束這個 App', '在 Finder 的「下載項目」找到 Meeting Transcriber', '拖到「應用程式」資料夾，再從那裡打開'],
 },
 en: {
   rec: 'Record', recording: 'Recording', imp: 'Import', impA: 'Import a recording', find: 'Search meetings', set: 'Settings', exp: 'Export', more: 'More for this meeting',
   menuL: 'Meetings', title: 'Meeting name', play: 'Play', pause: 'Pause', resume: 'Resume', end: 'End', seek: 'Playback position', undo: 'Undo', cancel: 'Cancel', close: 'Close', ok: 'OK',
-  me: 'Me', them: 'Them', wait: 'Speech will appear here', paused: 'Paused', wrap: 'Finishing up',
+  me: 'Me', them: 'Them', wait: 'Speech will appear here', paused: 'Paused', wrap: 'Finishing up', script: 'Transcript', tuck: 'Shrink to caption',
 
   qLang: 'Language', qBe: 'Transcribe', qTr: 'Translate', trOn: 'To Chinese', qVoc: 'Vocabulary', on: 'On', off: 'Off',
   lzh: 'Chinese', lzhS: 'Mixed English is fine', len: 'English', lenS: 'English only', lauto: 'Auto', lautoS: 'Other languages, or when you are not sure',
@@ -93,7 +93,7 @@ en: {
   sFmt: 'Export format', sFmtH: 'Default when you save a file', fmt: {txt: 'Plain text (.txt)', md: 'Markdown (.md)'},
   sHelp: 'Help', hGuide: 'Show the guide again', hLogs: 'Show log files', hNotices: 'Third-party licences',
 
-  bSys: 'Can’t hear this Mac’s audio, recording the microphone only. The other side won’t be in the transcript.', bSysB: 'Open System Settings', bQueue: n => `${n} pieces waiting to be transcribed, text will take longer to appear`, bUpdate: v => `Version ${v} is available`, bUpdateB: 'Download',
+  bSys: 'Can’t hear this Mac’s audio, recording the microphone only. The other side won’t be in the transcript.', bSysS: 'Can’t hear this Mac, microphone only', bSysB: 'Open System Settings', bQueue: n => `${n} pieces waiting to be transcribed, text will take longer to appear`, bUpdate: v => `Version ${v} is available`, bUpdateB: 'Download',
 
   obOf: (a, b) => `Step ${a} of ${b}`, obNext: 'Next', obPrev: 'Back', obGo: 'Get started',
   ob1: 'Welcome', ob1P: 'Meeting Transcriber records your microphone and your Mac’s audio together and turns them into text as you talk. It works for calls, in-person and hybrid meetings.', ob1Q: 'A few steps and you are set.',
@@ -101,7 +101,7 @@ en: {
   pSys: 'This Mac’s audio', pSysS: 'To hear the other side of a call. Audio only, your screen is never read.', pMic: 'Microphone', pMicS: 'To hear you, or a meeting in the room.', pOn: 'Allowed', pGo: 'Allow', pSet: 'Open System Settings',
   pSysNo: 'System audio recording is off. Open System Settings and turn on Meeting Transcriber under Screen & System Audio Recording.', pMicNo: 'The microphone is off. Turn on Meeting Transcriber in System Settings under Privacy & Security.', pAsk: 'Choose Allow in the macOS window', pBoth: 'Both permissions are on',
   ob3: 'Where to transcribe', ob3P: 'You can switch any time, right below Record.', obL: 'On device', obLS: 'Audio is never uploaded, good for sensitive meetings. Works right away; a better Chinese model (1.5 GB) downloads in the background.', obC: 'Cloud', obCS: 'Fastest. Audio is processed by Groq, needs internet and a free key.',
-  ob4: 'All set', ob4P: 'Press Record for your first meeting. During the call a small caption floats on your screen. Drag it anywhere; move over it to pause or end.',
+  ob4: 'All set', ob4P: 'Press Record for your first meeting. The window then steps aside and only a small caption stays on your screen. Drag it anywhere; move over it to pause, end or open the transcript.',
   loc: 'Move the app to Applications first', locP: 'The app was opened straight from Downloads, so macOS runs it from a temporary place and permissions may not stick.', locS: ['Quit this app', 'Find Meeting Transcriber in Downloads', 'Drag it to Applications and open it from there'],
 }};
 const PALETTE_NAMES = {zh: {mist: '晨霧', peach: '蜜桃', sea: '海水', lilac: '薰衣草', pearl: '珍珠', mono: '黑白'},

@@ -12,7 +12,7 @@ body.on{opacity:1}
 #fl.duo{width:720px;height:112px}.drag #fl{cursor:grabbing}
 .in{position:absolute;inset:0;display:flex;align-items:center;gap:11px;padding:0 20px;transform:translateY(8px);transition:transform .7s var(--spring)}
 .on .in{transform:none}.drag .in{transform:scale(1.02)}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;transition:opacity .3s}.paused .dot{opacity:.35}.wrap .dot{opacity:0}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--ink);flex:none;transition:opacity .3s,background-color .3s}.deaf .dot{background:#b45309}.paused .dot{opacity:.35}.wrap .dot{opacity:0}
 time{font-weight:600;font-variant-numeric:tabular-nums}
 .one{position:relative;flex:1;height:30px}.duo .one{height:58px}
 .one>div{position:absolute;inset:0;display:flex;gap:9px;align-items:center;font-size:16px;font-weight:500;transition:opacity .35s var(--out),transform .5s var(--out),filter .35s}
@@ -24,7 +24,7 @@ time{font-weight:600;font-variant-numeric:tabular-nums}
 .ctl>div{overflow:hidden;display:flex;gap:8px;padding:6px 0}
 .hover .ctl,.paused .ctl{grid-template-columns:1fr;opacity:1;margin-inline-start:0}.wrap .ctl{display:none}
 button{display:inline-flex;align-items:center;gap:7px;min-height:40px;padding:0 14px;border:0;border-radius:99px;background:#fff0;color:inherit;font:inherit;font-weight:500;white-space:nowrap;cursor:pointer;transition:background-color .28s var(--out),transform .5s var(--spring)}
-button:hover{background:#ffffffa6}button:active{transform:scale(.95);transition-duration:.16s}
+button.over{background:#ffffffd9}button.over svg{transform:scale(1.1)}button:active{transform:scale(.95);transition-duration:.16s}
 button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;transition:opacity .2s,transform .45s var(--spring)}
 #rp{display:inline-grid;place-items:center;padding:0 11px}#rp svg{grid-area:1/1}
 #rp svg:last-child,.paused #rp svg:first-child{opacity:0;transform:scale(.4) rotate(-50deg)}.paused #rp svg:last-child{opacity:1;transform:none}
@@ -32,13 +32,13 @@ button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7
 </style></head><body>
 <div id="wave"></div>
 <div id="fl"><div class="in"><span class="dot"></span><time id="time">00:00</time><div class="one" id="one"></div>
-<div class="ctl"><div><button id="rp"><svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button id="end"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg><span id="endt"></span></button></div></div></div></div>
+<div class="ctl"><div><button id="rp"><svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button id="win"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h9"/></svg><span id="wint"></span></button><button id="end"><svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg><span id="endt"></span></button></div></div></div></div>
 <script src="/static/aurora.js"></script><script src="/static/text.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id), root = document.body.classList;
 const tell = (kind, more) => window.webkit?.messageHandlers?.strip?.postMessage({kind, ...more});
-let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null;
+let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0;
 
 /* ── the haze follows the content: as wide as the text, wider with the buttons ── */
 const haze = {a: 0, b: 0, grow: 0, tall: 1, ta: 0, tb: 0, tgrow: 0, ttall: 1};
@@ -89,6 +89,7 @@ function speak() {
   $('fl').classList.toggle('duo', translate);
   if (wrapping) return say('', tx('wrap'));
   if (paused) return say('', tx('paused'));
+  if (deaf && (!last || Date.now() < deaf)) return say('', tx('bSysS'));
   last ? say(last.source, last.text, translate && last.tr) : say('', tx('wait'));
 }
 
@@ -99,7 +100,7 @@ function clock() { const s = seconds(), p = n => String(n).padStart(2, '0'); $('
 setInterval(() => visible && clock(), 500);
 
 function state(d) {
-  if (d.recording && !recording) { banked = 0; last = null; wrapping = false; }
+  if (d.recording && !recording) { banked = 0; last = null; wrapping = false; hears(true); }
   const running = d.recording && !d.paused;
   if (running && !since) since = Date.now();
   if (!running && since) { banked += Date.now() - since; since = 0; }
@@ -114,14 +115,18 @@ function state(d) {
   if (changed) speak();
 }
 
+/* The other side can't be heard. Said for a while, then only the dot tells. */
+function hears(on) { deaf = on ? 0 : Date.now() + 8000; root.toggle('deaf', !on); }
+
 const voice = Aurora.voice(), es = new EventSource('/events');
-function look(l) { Aurora.palette(l.palette); LANG = l.lang; $('endt').textContent = tx('end'); $('end').setAttribute('aria-label', tx('end')); if (visible) speak(); }
+function look(l) { Aurora.palette(l.palette); LANG = l.lang; $('endt').textContent = tx('end'); $('wint').textContent = tx('script'); $('end').setAttribute('aria-label', tx('end')); if (visible) speak(); }
 es.onmessage = ({data}) => {
   const {type, data: d, ...init} = JSON.parse(data);
   if (type === 'init') { translate = init.translate; look(init.look); state(init); }
   else if (type === 'state') state(d);
   else if (type === 'level') voice.hear(d);
   else if (type === 'look') look(d);
+  else if (type === 'sys_audio') { hears(d.ok); if (visible) speak(); }
   else if (type === 'translate') { translate = d; if (visible) speak(); }
   else if (type === 'transcript' && recording && d.tag !== 'dropped' && d.live) { last = d.in_person === false ? d : {...d, source: ''}; if (!paused) speak(); }
 };
@@ -129,11 +134,14 @@ es.onmessage = ({data}) => {
 /* ── called by strip.py ── */
 function appear() { visible = true; root.add('on'); haze.grow = 0; haze.tgrow = 1; haze.a = haze.b = $('fl').offsetWidth / 2; speak(); requestAnimationFrame(tick); }
 function vanish() { root.remove('on', 'hover'); haze.tgrow = 0; setTimeout(() => { if (!root.contains('on')) visible = false; }, 650); }
-function hover(on) { root.toggle('hover', on); setTimeout(fit, 20); setTimeout(refit, 480); }
+function hover(on) { root.toggle('hover', on); if (!on) point(-1, -1); setTimeout(fit, 20); setTimeout(refit, 480); }
+/* :hover never comes in an inactive app, so strip.py says where the pointer is. */
+function point(x, y) { const b = document.elementFromPoint(x, y)?.closest('button'); document.querySelectorAll('button').forEach(e => e.classList.toggle('over', e === b)); }
 function dropped() { if (root.contains('drag')) { root.remove('drag'); tell('drop'); } }
-Object.assign(window, {appear, vanish, hover, dropped});
+Object.assign(window, {appear, vanish, hover, point, dropped});
 
 $('rp').onclick = () => fetch('/pause', {method: 'POST'});
+$('win').onclick = () => tell('open');
 $('end').onclick = () => { fetch('/stop', {method: 'POST'}); tell('open'); };
 document.addEventListener('pointerdown', e => { if (e.button || e.target.closest('button')) return; root.add('drag'); tell('grab'); });
 document.addEventListener('pointerup', dropped);
