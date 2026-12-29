@@ -227,6 +227,7 @@ function dress(to, held) {
   root.toggle('notch', to === 'notch');
   root.toggle('tiny', to === 'time');
   root.remove('back', 'tell');
+  seen = 0;                               // moving the list resets its scroll: not the user scrolling back
   if (to === 'notch') $('cap').append($('one'), $('log'));
   else { $('time').after($('one')); $('fl').after($('log')); }
   if (crossing) tell('place', {notch: to === 'notch', held: !!held});
@@ -249,7 +250,7 @@ function arrange(held) {
   if ((to === 'notch') === (now === 'notch') || !now) return dress(to, held);
   root.add('swap');                         // out here, then in over there
   shape();
-  changing = setTimeout(() => { dress(fits(), held); setTimeout(() => { root.remove('swap'); refit(); }, 60); }, 240);
+  changing = setTimeout(() => { dress(fits(), held); setTimeout(() => { root.remove('swap'); refit(); latest(); }, 60); }, 240);
 }
 /* Pulled down off the notch, and brought back near it, with the button still down. */
 function torn() {
