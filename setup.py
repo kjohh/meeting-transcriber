@@ -59,6 +59,8 @@ DATA_FILES = [
     ("", ["THIRD_PARTY_NOTICES.md"]),
 ]
 
+CALENDAR_USAGE = "匯出逐字稿時，用來附上這場會議在行事曆上的名稱、時間和受邀的人。只讀取，不會更改你的行事曆。"
+
 OPTIONS = {
     "argv_emulation": False,
     "iconfile": "icon.icns",
@@ -77,6 +79,7 @@ OPTIONS = {
         "AVFoundation",
         "Security",
         # Our own modules next to app.py (also found by the analyser).
+        "calendar_events",
         "mainwindow",
         "meeting_audio",
         "meetings",
@@ -132,6 +135,10 @@ OPTIONS = {
         # Replaces the old Screen Recording permission; the screen is never read.
         "NSAudioCaptureUsageDescription":
             "用來擷取電腦播放的聲音（例如線上會議中對方的聲音），轉成逐字稿。不會讀取你的畫面。",
+        # The macOS question comes only when the user asks for the calendar in
+        # the export menu. macOS 14 and later read the first key, older the second.
+        "NSCalendarsFullAccessUsageDescription": CALENDAR_USAGE,
+        "NSCalendarsUsageDescription": CALENDAR_USAGE,
         "LSMinimumSystemVersion": "14.4",
         # Apple Silicon only: local transcription is too slow on Intel to be usable.
         "LSArchitecturePriority": ["arm64"],

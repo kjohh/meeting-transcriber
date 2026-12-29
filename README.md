@@ -76,6 +76,7 @@ DEVELOPER_ID="Developer ID Application: HAO HSIANG HSIA (R7RB39B5XN)" NOTARY_PRO
 - **Backend 切換**：UI dropdown 一鍵切雲端 / 本機，敏感會議走本地
 - **金鑰即時驗證**：填寫 Groq 金鑰時直接打 API 測試，無效不存；金鑰存在 macOS 鑰匙圈，不寫進設定檔
 - **模型 cache 共用 lazy-take-notes**：本機若已裝過 [lazy-take-notes](https://github.com/CJHwong/lazy-take-notes)，模型不會重複下載
+- **匯出給 AI 整理**：App 本身不做摘要。匯出時可以附上會議資訊（名稱、時間、詞彙、行事曆上的名稱和受邀的人）和「給 AI 的整理說明」，貼給 Claude 就能寫出摘要、決定和待辦
 - **原生 Save 對話框**：透過 pywebview JS API bridge 呼叫 macOS save panel
 - **權限自動偵測**：onboarding 內 polling 系統音訊權限（helper `--preflight`）+ `AVCaptureDevice.authorizationStatus`，授權完成瞬間顯示綠 ✓
 
@@ -92,6 +93,7 @@ session 期間語言 / backend 鎖定（避免「UI 改了但 in-flight session 
 ## 技術細節
 
 - **系統音擷取**：Swift binary 用 Core Audio process tap (macOS 14.4+)，權限是「僅系統音訊錄製」，不需要 BlackHole 等虛擬音訊裝置
+- **行事曆**（選用）：匯出時勾「會議資訊」再按「開啟」才會要求權限。只讀取，只帶入會議名稱、時間和人名，不含 email、備註、地點和連結
 - **前端即時更新**：Server-Sent Events (`/events`)
 - **設定儲存**：
   - Source mode：`./.config.json` + `./.vocab.local`（gitignored）

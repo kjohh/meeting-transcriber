@@ -38,7 +38,7 @@ const S = {
   cloudModel: '', zhModel: 'breeze-q8', format: 'txt', show: 'notch', keep: 'keep', palette: 'mist',
   models: {}, download: null, usage: null, version: '',
   re: {active: false}, upload: null, versions: 0, doing: null,
-  exp: {translation: true, details: false}, bars: {},
+  exp: {translation: true, details: false, brief: false}, bars: {},
 };
 const find = id => S.list.find(m => m.id === id);
 const isLive = id => !!S.rec && S.rec.id === id;
@@ -507,7 +507,7 @@ function look(l) {
 
 /* ── menus, dialogs, messages ── */
 let back = null;
-function menusOff() { $('#menu').classList.add('off'); $('#exp').classList.add('off'); }
+function menusOff() { lookAway(); $('#menu').classList.add('off'); $('#exp').classList.add('off'); }
 function shut() { menusOff(); qshut(); }
 function dialog(html, cls = '', label = '') {
   shut();
@@ -548,11 +548,55 @@ function exporting() {
   const e = $('#exp');
   if (!e.classList.contains('off')) return shut();
   shut();
-  const row = (k, t, hint) => `<div class="row"><button class="ck" role="checkbox" aria-label="${tx(t)}" aria-checked="${S.exp[k]}" data-x="${k}">${I('ok')}</button><div>${tx(t)}${hint ? `<small>${tx(hint)}</small>` : ''}</div></div>`;
-  e.innerHTML = `<h2>${tx('exH')}</h2>${S.m.lines.some(l => l.tr) ? row('translation', 'exB') : ''}${row('details', 'exD', 'exDS')}<div class="act"><button class="btn" data-a="copy">${I('copy')}${tx('copy')}</button><button class="btn p" data-a="save">${tx('save')}</button></div>`;
+  const row = (k, t, hint, more = '') => `<div class="row"><button class="ck" role="checkbox" aria-label="${tx(t)}" aria-checked="${S.exp[k]}" data-x="${k}">${I('ok')}</button><div>${tx(t)}${hint ? `<small>${tx(hint)}</small>` : ''}${more}</div></div>`;
+  e.innerHTML = `<h2>${tx('exH')}</h2>${S.m.lines.some(l => l.tr) ? row('translation', 'exB') : ''}${row('details', 'exD', 'exDS', '<div class="qn" id="cal" role="status"><p></p></div>')}${row('brief', 'exI', 'exIS')}<div class="act"><button class="btn" data-a="copy">${I('copy')}${tx('copy')}</button><button class="btn p" data-a="save">${tx('save')}</button></div>`;
   e.classList.remove('off');
+  lookUp();
 }
-const exportURL = fmt => `/meetings/${S.cur}/export?format=${fmt}&translation=${+S.exp.translation}&details=${+S.exp.details}`;
+const exportURL = (id, fmt) => `/meetings/${id}/export?format=${fmt}&translation=${+S.exp.translation}&details=${+S.exp.details}&brief=${+S.exp.brief}`;
+/* "Meeting details" says what it takes from the calendar. Nothing looks at the
+   calendar while that box is empty, and macOS asks only after "Allow". */
+let looking = null, lookNo = 0, access = '';
+function lookAway() { lookNo++; looking = null; }
+function calLine(html) {
+  const p = $('#cal p');
+  if (!p) return;
+  const had = $('#cal').classList.contains('on'), held = p.contains(document.activeElement), from = p.offsetHeight;
+  if (html) p.innerHTML = `<span>${html}</span>`;
+  $('#cal').classList.toggle('on', !!html);
+  if (html && had) { anim(p, [{height: from + 'px'}, {height: p.scrollHeight + 'px'}], {duration: 280}); anim(p.firstChild, [{opacity: 0}, {opacity: 1}], {duration: 280}); }
+  if (held) $('[data-x=details]').focus({preventScroll: true});       // its button is gone
+}
+const calBusy = key => calLine(`<b class="st now"><i></i>${tx(key)}</b>`);
+function lookUp() {
+  lookAway();
+  access = '';
+  if (!S.exp.details) return calLine('');
+  const no = lookNo;
+  calBusy('calWait');
+  looking = call('GET', `/meetings/${S.cur}/calendar`, null, true).then(d => { if (no === lookNo) { looking = null; calSay(d || {}); } });
+}
+function calSay({state, title, people}) {
+  const button = (a, t) => `<button class="btn" data-a="${a}">${tx(t)}</button>`;
+  access = state;
+  calLine(state === 'found' ? esc(tx('calHas', title, people)) : state === 'ask' ? tx('calAsk') + button('calAsk', 'pGo') : state === 'denied' ? tx('calNo') + button('calSettings', 'pSet')
+    : tx({none: 'calNone', unknown: 'calNever'}[state] || 'calOff'));
+}
+async function calAllow() {
+  lookAway();
+  const no = lookNo;
+  calBusy('pAsk');
+  const d = await post('/calendar/access', {}, true);
+  if (no !== lookNo) return;
+  if (d?.state === 'granted') lookUp(); else calSay(d || {});
+}
+/* Back from System Settings. */
+addEventListener('focus', () => { if (access === 'denied' && !$('#exp').classList.contains('off')) lookUp(); });
+/* The menu stays until the calendar has answered, so the wait can be seen. */
+async function exportReady() {
+  if (looking) { $$('#exp .act button').forEach(b => { b.disabled = true; }); await looking; }
+  shut();
+}
 
 /* ── first run ── */
 let guideAt = 1, way = 'local', polling = 0, meter = 0, testing = false, sysRefused = false;
@@ -617,17 +661,20 @@ function markdown(md) {
 const DO = {
   settings: () => show('settings'), meeting: () => show('meeting'), menu, export: exporting, play: togglePlay,
   yes: () => { const f = yes; undialog(); f?.(); }, no: undialog, toast: () => { const f = onToast; hideToast(); f?.(); },
+  calAsk: calAllow, calSettings: () => native()?.open_calendar_settings?.(),
   async copy() {
-    shut();
+    const id = S.cur;
     let ok;
-    if (native()?.copy_meeting) ok = (await native().copy_meeting(S.cur, S.exp.translation, S.exp.details)).ok;
-    else ok = await fetch(exportURL('txt')).then(r => r.text()).then(t => navigator.clipboard.writeText(t)).then(() => true, () => false);
+    await exportReady();
+    if (native()?.copy_meeting) ok = (await native().copy_meeting(id, S.exp.translation, S.exp.details, S.exp.brief)).ok;
+    else ok = await fetch(exportURL(id, 'txt')).then(r => r.text()).then(t => navigator.clipboard.writeText(t)).then(() => true, () => false);
     toast(tx(ok ? 'tCopy' : 'tFail'));
   },
   async save() {
-    shut();
-    if (!native()?.save_meeting) return void (location.href = exportURL(S.format));
-    const r = await native().save_meeting(S.cur, S.exp.translation, S.exp.details);
+    const id = S.cur;
+    await exportReady();
+    if (!native()?.save_meeting) return void (location.href = exportURL(id, S.format));
+    const r = await native().save_meeting(id, S.exp.translation, S.exp.details, S.exp.brief);
     if (r.ok) toast(tx('tSave')); else if (!r.cancelled) toast(said(r.error));
   },
   async retr() { shut(); if (S.backend === 'cloud' && !S.hasKey) return needKey(); await post(`/meetings/${S.cur}/retranscribe`, {backend: S.backend, language: S.lang}); },
@@ -668,7 +715,7 @@ document.addEventListener('click', e => {
   if (d.rm) { anim(b, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(.8)'}], {duration: 160, fill: 'both'}).finished.then(() => b.remove()); return dropWord(d.rm); }
   if (d.a) return DO[d.a]?.();
   if (d.m) { const hit = S.hits?.find(h => h.meeting.id === d.m); return d.m === S.cur && !hit ? show('meeting') : open(d.m, hit?.lines[0]); }
-  if (d.x) { S.exp[d.x] = !S.exp[d.x]; return b.setAttribute('aria-checked', S.exp[d.x]); }
+  if (d.x) { S.exp[d.x] = !S.exp[d.x]; b.setAttribute('aria-checked', S.exp[d.x]); if (d.x === 'details') lookUp(); return; }
   if (d.pal) { look({palette: d.pal, lang: LANG}); return post('/look', {palette: d.pal}); }
   if (d.lang) { $$('#lang button').forEach(x => x.setAttribute('aria-pressed', x === b)); drawSeg(); return void setTimeout(() => post('/look', {lang: d.lang}), still.matches ? 0 : 260); }
   if (d.get) return post('/model/download', {model: d.get});

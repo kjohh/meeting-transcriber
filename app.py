@@ -539,27 +539,98 @@ def check_for_update():
         _broadcast("update", _update_info)
 
 
-def export_meeting(m: dict, fmt: str, translation: bool = True, details: bool = False) -> str:
+def _calendar_event(m: dict) -> tuple[str, Optional[dict]]:
+    """(state, event) of the calendar entry this recording belongs to; the
+    states are in calendar_events.py. Looked up each time and never stored: it
+    goes by the time of the recording, so renaming the meeting changes nothing.
+    Only `clock` is a time we measured. Imported files don't have it, and the
+    start of a draft from an old version is a guess."""
+    if not m["clock"]:
+        return "unknown", None
+    import calendar_events      # here, so that nothing of it is loaded before it is needed
+    at, epoch = m["clock"][-1]
+    return calendar_events.find(m["clock"][0][1], epoch + max(0.0, (m["duration"] or 0.0) - at))
+
+
+def _event_lines(event: Optional[dict], en: bool) -> list[tuple[str, str]]:
+    if event is None:
+        return []
+    start, end = (datetime.fromtimestamp(event[k]) for k in ("start", "end"))
+    until = end.strftime("%H:%M" if end.date() == start.date() else "%Y-%m-%d %H:%M")
+    rows = [("Calendar entry" if en else "行事曆名稱", event["title"]),
+            ("Scheduled" if en else "排定時間", f"{start:%Y-%m-%d %H:%M} - {until}"),
+            ("Invited" if en else "受邀的人", (", " if en else "、").join(event["people"]))]
+    return [r for r in rows if r[1]]
+
+
+def _about(m: dict, en: bool) -> list[tuple[str, str]]:
+    minutes = max(1, round((m.get("duration") or 0) / 60))
+    vocab = (", " if en else "、").join(_vocab_lines())
+    return [("Meeting" if en else "會議", m["title"]),
+            ("Time" if en else "時間", m["started"].replace("T", " ")[:16]),
+            ("Length" if en else "長度", f"{minutes} min" if en else f"{minutes} 分鐘"),
+            *_event_lines(_calendar_event(m)[1], en),
+            *([("Vocabulary" if en else "詞彙", vocab)] if vocab else [])]
+
+
+def _instructions(en: bool, speakers: bool, background: bool) -> list[str]:
+    """What an AI needs to know to write the notes: a sentence, then points.
+    Mentions only what this export has."""
+    if en:
+        return [t for t in (
+            "Below is the transcript of a meeting. Please write a summary of 3 to 5 sentences, "
+            "the decisions, and the to-dos with an owner for each.",
+            "The transcript comes from speech recognition, so some words were misheard. Go by the context.",
+            speakers and '"Me" is what the microphone heard, "Them" is what the computer played. '
+                         "Either can be more than one person.",
+            background and 'Use "Background" only to correct names and terms. '
+                           "It is not something said in this meeting.",
+            "List as a decision only what was really settled, not what was still being discussed.",
+            "Leave the owner empty when unsure, and mark every other item you are unsure about.",
+            "Give the time of the line each item is based on.",
+            "Do not add anything that is not in the transcript.") if t]
+    return [t for t in (
+        "下面是一場會議的逐字稿。請寫出：摘要（3 到 5 句）、決定、待辦（每項附上負責人）。",
+        "逐字稿由語音辨識產生，會有聽錯的字，請照上下文判斷。",
+        speakers and "「我」是麥克風收到的聲音，「對方」是電腦播放的聲音，兩邊都可能不只一個人。",
+        background and "「背景資料」只用來校正人名和用詞，不是這場會議的內容。",
+        "真正談定的才列為決定，還在討論的不算。",
+        "負責人不確定就留空，其他不確定的項目請標明。",
+        "每一項都附上所根據那一句的時間。",
+        "不要加入逐字稿裡沒有的內容。") if t]
+
+
+def export_meeting(m: dict, fmt: str, translation: bool = True, details: bool = False,
+                   brief: bool = False) -> str:
     """A meeting as the export menu asks for it. *details*: when it was, how
-    long, and the user's vocabulary, for whoever (or whatever) reads on."""
+    long, its calendar entry and the user's vocabulary, for whoever (or
+    whatever) reads on. *brief*: instructions for an AI on top. Can take a few
+    seconds (the calendar), so not for the main thread."""
     if not translation:
         m = {**m, "lines": [{**l, "tr": ""} for l in m["lines"]]}
     body = format_transcript(m["lines"], fmt, m)
-    if not details:
+    if not details and not brief:
         return body
     en = load_look()["lang"] == "en"
-    minutes = max(1, round((m.get("duration") or 0) / 60))
-    about = [(("Meeting", "會議")[not en], m["title"]),
-             (("Time", "時間")[not en], m["started"].replace("T", " ")[:16]),
-             (("Length", "長度")[not en], f"{minutes} min" if en else f"{minutes} 分鐘")]
-    vocab = "、".join(_vocab_lines()) if not en else ", ".join(_vocab_lines())
-    if vocab:
-        about.append((("Vocabulary", "詞彙")[not en], vocab))
     colon = ": " if en else "："
+    about = _about(m, en) if details else []
+    first, *points = _instructions(en, any(_who(l, m) for l in m["lines"]), details) if brief else [""]
+    top, background, transcript = (("Instructions", "Background", "Transcript") if en else
+                                   ("整理說明", "背景資料", "逐字稿"))
+    todo = "".join(f"\n- {p}" for p in points)
     if fmt == "md":     # title and time are in the header already
         head, rest = body.split("\n\n", 1)
-        return head + "\n\n" + "\n".join(f"- {k}{colon}{v}" for k, v in about[2:]) + "\n" + rest
-    return "\n".join(f"{k}{colon}{v}" for k, v in about) + "\n\n" + body
+        rest = "".join(f"- {k}{colon}{v}\n" for k, v in about[2:]) + rest
+        if not brief:
+            return f"{head}\n\n{rest}"
+        facts, _, lines = rest.partition("\n\n")
+        return (f"{head}\n\n## {top}\n\n{first}\n{todo}\n\n## {background}\n\n{facts}"
+                f"\n\n## {transcript}\n\n{lines}")
+    facts = "\n".join(f"{k}{colon}{v}" for k, v in about)
+    if not brief:
+        return f"{facts}\n\n{body}"
+    return (f"{top}\n{first}{todo}\n\n" + (f"{background}\n{facts}\n\n" if facts else "")
+            + f"{transcript}\n{body}")
 
 
 def format_transcript(lines: list[dict], fmt: str, meeting: Optional[dict] = None) -> str:
@@ -2548,8 +2619,25 @@ def route_meeting_export(mid):
         return jsonify({"ok": False, "error": "bad format"}), 400
     m = _library.snapshot(mid)
     flags = {"translation": request.args.get("translation") != "0",
-             "details": request.args.get("details") == "1"}
+             "details": request.args.get("details") == "1",
+             "brief": request.args.get("brief") == "1"}
     return _download(export_meeting(m, fmt, **flags), _export_name(m, fmt), fmt)
+
+
+@app.route("/meetings/<mid>/calendar")
+def route_meeting_calendar(mid):
+    """What an export with details would take from the calendar. Never makes
+    macOS ask for access."""
+    state, event = _calendar_event(_library.snapshot(mid))
+    return jsonify({"ok": True, "state": state, "title": event["title"] if event else "",
+                    "people": len(event["people"]) if event else 0})
+
+
+@app.route("/calendar/access", methods=["POST"])
+def route_calendar_access():
+    """Have macOS ask the user. Answers when the user has."""
+    import calendar_events
+    return jsonify({"ok": True, "state": calendar_events.ask()})
 
 
 def _export_name(m: dict, fmt: str) -> str:
@@ -4545,6 +4633,16 @@ if __name__ == "__main__":
             except Exception as e:
                 return {"ok": False, "error": str(e)}
 
+        def open_calendar_settings(self):
+            try:
+                subprocess.Popen([
+                    "open",
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+                ])
+                return {"ok": True}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
         def drag_window(self):
             from PyObjCTools import AppHelper
             import mainwindow
@@ -4637,11 +4735,11 @@ if __name__ == "__main__":
                 _mark_unsaved(False)
             return r
 
-        def copy_meeting(self, mid, translation=True, details=False):
+        def copy_meeting(self, mid, translation=True, details=False, brief=False):
             """Put a meeting on the clipboard. Done here because the page
             only gets to within the click itself."""
             try:
-                text = export_meeting(_library.snapshot(mid), "txt", translation, details)
+                text = export_meeting(_library.snapshot(mid), "txt", translation, details, brief)
             except (meetings.MeetingNotFound, OSError, ValueError):
                 return {"ok": False, "error": "找不到這場會議"}
             import AppKit
@@ -4649,14 +4747,14 @@ if __name__ == "__main__":
             board.clearContents()
             return {"ok": bool(board.setString_forType_(text, AppKit.NSPasteboardTypeString))}
 
-        def save_meeting(self, mid, translation=True, details=False):
+        def save_meeting(self, mid, translation=True, details=False, brief=False):
             """Native save dialog for one meeting of the library."""
             try:
                 m = _library.snapshot(mid)
             except (meetings.MeetingNotFound, OSError, ValueError):
                 return {"ok": False, "error": "找不到這場會議"}
             return self._save_as(_export_name(m, load_export_format()),
-                                 lambda out_fmt: export_meeting(m, out_fmt, translation, details))
+                                 lambda out_fmt: export_meeting(m, out_fmt, translation, details, brief))
 
         def _save_as(self, default_name, content):
             win = webview.windows[0] if webview.windows else None

@@ -106,6 +106,7 @@ codesign -dvv "$APP" 2>&1 | grep -E "Identifier|Authority|Signature|flags|TeamId
 if [ -z "${DEVELOPER_ID:-}" ] && [ "${RESET_TCC:-0}" = "1" ]; then
   tccutil reset AudioCapture "$BUNDLE_ID" > /dev/null 2>&1 || true
   tccutil reset Microphone   "$BUNDLE_ID" > /dev/null 2>&1 || true
+  tccutil reset Calendar     "$BUNDLE_ID" > /dev/null 2>&1 || true
   echo "✓ (ad-hoc dev build) permission entries reset — next launch will ask again"
 fi
 

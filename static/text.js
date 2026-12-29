@@ -26,7 +26,8 @@ zh: {
   up0: '正在轉錄檔案', upP: (a, b) => b > 1 ? `第 ${a} 段，共 ${b} 段（每段約 10 分鐘）` : '長的檔案要幾分鐘，可以先做別的事',
   re0: '正在重新轉錄', reP: (a, b) => b ? `完成 ${Math.round(a / b * 100)}%。做完才會換掉現在的內容` : '做完才會換掉現在的內容', reDone: '重轉好了，原本的版本還留著', reFail: '重轉沒有完成，內容沒有變',
 
-  exH: '要一起匯出哪些？', exB: '中文翻譯', exD: '會議資訊', exDS: '名稱、時間、你的詞彙', copy: '複製', save: '儲存檔案',
+  exH: '要一起匯出哪些？', exB: '中文翻譯', exD: '會議資訊', exDS: '名稱、時間、你的詞彙，可以加上行事曆', exI: '給 AI 的整理說明', exIS: '請它寫出摘要、決定和待辦', copy: '複製', save: '儲存檔案',
+  calWait: '正在看行事曆', calHas: (t, n) => (t ? `會附上行事曆的「${t}」` : '會附上行事曆的時間') + (n ? `，和 ${n} 個受邀的人` : ''), calNone: '行事曆上這段時間沒有會議', calAsk: '要附上行事曆的會議名稱和受邀的人嗎？', calNo: '行事曆的權限是關閉的', calOff: '這次讀不到行事曆，不會附上', calNever: '不知道這場是什麼時候開的，不會附上行事曆',
   tCopy: '已複製', tSave: '已儲存', tLearn: (a, b) => `之後聽到「${a}」都改成「${b}」？`, learn: '記住', tLearned: '記住了，已經加進詞彙', tBin: '已移到垃圾桶', tFail: '沒有成功，請再試一次',
   delH: '刪除這場會議？', delP: n => `「${n}」的逐字稿和錄音會移到垃圾桶。`, delB: '刪除',
   trH: '開啟翻譯？', trP: '翻譯會把逐字稿的文字傳到 Groq。聲音仍然只在本機轉錄。', trB: '開啟翻譯',
@@ -79,7 +80,8 @@ en: {
   up0: 'Transcribing your file', upP: (a, b) => b > 1 ? `Part ${a} of ${b}, about 10 minutes each` : 'Long files take a few minutes. You can do something else meanwhile',
   re0: 'Transcribing again', reP: (a, b) => b ? `${Math.round(a / b * 100)}% done. The current text is replaced only at the end` : 'The current text is replaced only at the end', reDone: 'Done. The earlier version is kept', reFail: 'Not finished; nothing was changed',
 
-  exH: 'What to include', exB: 'Chinese translation', exD: 'Meeting details', exDS: 'Name, time, your vocabulary', copy: 'Copy', save: 'Save file',
+  exH: 'What to include', exB: 'Chinese translation', exD: 'Meeting details', exDS: 'Name, time, your vocabulary, and your calendar if you like', exI: 'Instructions for the AI', exIS: 'Asks it for a summary, decisions and to-dos', copy: 'Copy', save: 'Save file',
+  calWait: 'Checking your calendar', calHas: (t, n) => (t ? `Adds “${t}” from your calendar` : 'Adds the time from your calendar') + (n ? `, ${n} invited` : ''), calNone: 'Nothing in your calendar at that time', calAsk: 'Add the event name and who was invited from your calendar?', calNo: 'Calendar access is off', calOff: 'Your calendar can’t be read right now, so it is left out', calNever: 'It is not known when this meeting took place, so no calendar',
   tCopy: 'Copied', tSave: 'Saved', tLearn: (a, b) => `Always change “${a}” to “${b}”?`, learn: 'Remember', tLearned: 'Remembered and added to vocabulary', tBin: 'Moved to Trash', tFail: 'That didn’t work. Please try again',
   delH: 'Delete this meeting?', delP: n => `The transcript and audio of “${n}” will move to Trash.`, delB: 'Delete',
   trH: 'Turn on translation?', trP: 'Translation sends the text of the transcript to Groq. Audio is still transcribed on device only.', trB: 'Turn on',

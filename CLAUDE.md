@@ -19,6 +19,7 @@
 app.py                                     ← Flask + pywebview entry，錄音、轉錄、HTTP API
 meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
+calendar_events.py                         ← 匯出時讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
 strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
@@ -32,12 +33,13 @@ native/Sources/coreaudio_tap/main.swift    ← Core Audio process tap 系統音�
 native/.build/release/coreaudio_tap        ← 編譯後的 binary（不進 git，但 py2app 會 bundle 進 .app）
 scripts/build-app.sh                       ← 完整 build：icon → 內建模型（checksum）→ Swift → py2app → sign-and-package
 scripts/sign-and-package.sh                ← 由內而外簽章 + hardened runtime；DEVELOPER_ID 時公證 + dmg
-entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風）/ ad-hoc 開發版多 disable-library-validation
+entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風、行事曆）/ ad-hoc 開發版多 disable-library-validation
 THIRD_PARTY_NOTICES.md                     ← 第三方授權（App 內「設定 → 關於」顯示）
 tests/test_pure.py                         ← 純函式 unittest：python3.13 -m unittest discover -s tests
 tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
 tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
                                            ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
+tests/test_calendar.py                     ← 匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
 tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、重連、一直斷時的警告（用假的 helper）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
@@ -239,6 +241,22 @@ chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz �
 - 整塊判斷完才切：幻覺、迴圈的過濾看整個 chunk，不然單獨一句「OK.」會被當成幻覺丟掉。
 - **面對面開會**：系統音沒有人聲（`in_person: true`），大家都在麥克風上，`mic` 不等於「我」，介面不能標。系統音中途放棄後（`sys_lost_at`）的行 `source` 是空的。
 
+### 匯出：App 不做摘要
+
+使用者把逐字稿連同背景資料貼給 AI，由它寫摘要、決定和待辦。背景資料（行事曆、人名、詞彙）會讓人名和用詞更準。兩個開關預設都關，不動的話匯出跟以前一樣，開關只記到 App 關閉為止：
+
+- **會議資訊**（`details`）：名稱、時間、詞彙，加上行事曆那一筆的名稱、排定時間、受邀的人。
+- **給 AI 的整理說明**（`brief`）：放在最前面，並把內容分成「背景資料」和「逐字稿」。只提這次匯出真的有的東西（沒有標「我／對方」就不解釋）。介面上不要用 agent 這個字。
+
+行事曆（`calendar_events.py`）：
+
+- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。勾了「會議資訊」才 import 和載入，啟動和錄音都不會碰到。
+- 每次匯出都重查，不存進會議：依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
+- 挑選：重疊最多的；差距在兩成以內算一樣好，依序看使用者有沒有受邀、人數、時間吻合。整天的、取消的、使用者拒絕的都不算。
+- 只帶名稱、時間、人名。名稱裡的連結和 email 會拿掉，只有 email 的人取 @ 前面那段，會議室不列。
+- 任何問題（沒權限、沒有事件、失敗、超過 3 秒）都只是不附行事曆，匯出照常。選單會說明這次有沒有附。
+- 只有按選單裡的「開啟」才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
+
 ### 金鑰驗證
 
 `POST /key` 收到金鑰時打 Groq `models.list()` 驗證；失敗回中文錯誤訊息，不存 invalid key。前端 `validateAndSaveKey()` 統一 onboarding 跟 Settings 兩處的 save+test 流程。
@@ -281,7 +299,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 跑 `./scripts/build-app.sh`：icon → 內建模型（checksum）→ Swift helper → py2app → `sign-and-package.sh`。
 
 - 簽章由內而外逐一簽每個 Mach-O（dylib、.so、`MacOS/python`、Swift helper）→ Python.framework → app，全部開 hardened runtime。不用 `--deep`（公證會擋沒 runtime / timestamp 的巢狀 binary）。
-- `DEVELOPER_ID="Developer ID Application: …"` 時加 timestamp、用 `entitlements.plist`（只有麥克風）；再設 `NOTARY_PROFILE`（`xcrun notarytool store-credentials` 建的 profile）會公證 app + dmg 並 staple。
+- `DEVELOPER_ID="Developer ID Application: …"` 時加 timestamp、用 `entitlements.plist`（麥克風和行事曆）；再設 `NOTARY_PROFILE`（`xcrun notarytool store-credentials` 建的 profile）會公證 app + dmg 並 staple。
 - 沒設時是 ad-hoc 開發版，用 `entitlements-dev.plist`：ad-hoc 沒有 Team ID，hardened runtime 會拒絕載入 Python.framework（"different Team IDs"），所以開發版多一個 disable-library-validation。開發版每次 build 簽章都變，build 腳本會 `tccutil reset AudioCapture / Microphone`。
 - `RESET_ONBOARDING=1 ./scripts/build-app.sh` 才會清 onboarding flag；`RESET_TCC=1` 才會清權限（會連 /Applications 的正式版權限一起清，因為是同一個 Bundle ID）。
 - Bundle ID（`setup.py` 的 `BUNDLE_ID`）第一個公證版發出後就不能改，改了使用者要全部重新授權。
@@ -316,7 +334,6 @@ Services Agreement 明訂禁止用客戶 input 訓練。但音訊仍會經 Groq 
 
 - 整體 UI / branding rebrand — gradient / glow / motion，更 fancy 的視覺
 - 換 fancy 名字
-- LLM summary / action items
 - Speaker diarization（目前只分麥克風與系統音兩邊，分不出同一邊的不同人）
 - 匯出 docx
 - Chunk 參數 UI 化（CHUNK_DURATION / PAUSE_DURATION 等）
