@@ -2,6 +2,8 @@
 
 個人用的會議逐字稿工具。錄製你的麥克風 + 電腦播放的聲音（線上會議對方的聲音），用 Whisper AI 即時轉成逐字稿。線上、實體、混合會議都能用。
 
+產品頁與下載：https://apps.kylehsia.com/meeting-transcriber/
+
 支援兩種轉錄後端，可隨時切換：
 
 | Backend | 模型 | 速度（10s 音訊） | 隱私 | 需要 |
