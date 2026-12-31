@@ -38,12 +38,15 @@ import AVFoundation
             let x = Array(x[1600..<(1600 + 64000)])     // whole periods
             var (s, c) = (0.0, 0.0)
             for (i, v) in x.enumerated() {
-                let p = 2 * .pi * 440 * Double(i) / 16000
-                s += Double(v) * sin(p) / 32000; c += Double(v) * cos(p) / 32000
+                let p: Double = 2 * .pi * 440 * Double(i) / 16000
+                let d = Double(v) / 32000
+                s += d * sin(p)
+                c += d * cos(p)
             }
             let rest = x.enumerated().map { i, v -> Float in
-                let p = 2 * .pi * 440 * Double(i) / 16000
-                return v - Float(s * sin(p) + c * cos(p))
+                let p: Double = 2 * .pi * 440 * Double(i) / 16000
+                let tone: Double = s * sin(p) + c * cos(p)
+                return v - Float(tone)
             }
             return 20 * log10(rms(rest) / rms(x))
         }

@@ -71,6 +71,31 @@ class Again(PageCase):
         self.until(lambda: self.lines() == ["0 other"])
         self.old_text_on_its_way(lambda: self.click(f'.m[data-m="{self.mid}"]'))
 
+    def test_done_while_the_page_still_catches_up_with_another(self):
+        A._broadcast_meeting(self.library.get(other := self.meeting("other")))
+        spin(0.1)
+        go, asked, real = threading.Event(), threading.Event(), A.app.view_functions["route_meeting"]
+        self.addCleanup(go.set)
+
+        def slow(mid):
+            r = real(mid)
+            if mid == self.mid and not asked.is_set():
+                asked.set()
+                go.wait(10)
+            return r
+        with mock.patch.dict(A.app.view_functions, route_meeting=slow):
+            self.js("""Object.defineProperty(document, 'hidden', {value: false, configurable: true});
+                       document.dispatchEvent(new Event('visibilitychange', {bubbles: true}));""")
+            self.until(asked.is_set)
+            self.click(f'.m[data-m="{other}"]')
+            self.until(lambda: self.lines() == ["0 other"])
+            spin(0.3)
+            swap(other, "x")
+            A._retranscribe_event(active=True, meeting=other, state="running", done=0, total=1, error="")
+            self.done()
+            go.set()
+            self.until(lambda: self.lines() == ["0 x"])
+
     def test_typing_goes_on_and_is_kept(self):
         self.edit('[data-l="1"] p', "bravo and more", leave=False)
         self.until(lambda: self.texts(self.mid)[1] == "bravo and more")
@@ -124,6 +149,53 @@ class Typing(PageCase):
         self.until(lambda: self.on_disk(mid)["lines"][0]["text"] == "one and a half", 2)
         self.edit("#title", "Plan", leave=False)
         self.until(lambda: self.on_disk(mid)["title"] == "Plan", 2)
+
+    def test_a_typo_in_the_title_that_was_already_saved(self):
+        """Taken back, and the field left before the next save."""
+        named, unnamed = self.meeting("one", title="Plan"), self.meeting("two")
+        self.open()
+        for mid in (named, unnamed):
+            self.click(f'.m[data-m="{mid}"]')
+            self.until(f"return document.querySelector('.m[aria-current=true]').dataset.m === '{mid}'")
+            spin(0.5)
+            was, shown = self.on_disk(mid)["title"], self.js("return document.querySelector('#title').value")
+            self.edit("#title", "Plxan", leave=False)
+            self.until(lambda: self.on_disk(mid)["title"] == "Plxan")
+            self.edit("#title", shown)
+            self.until(lambda: self.on_disk(mid)["title"] == was, 2)
+        self.assertEqual(self.bars(), "")
+
+    def test_the_command_key_does_not_undo_a_name_from_the_calendar(self):
+        mid = self.meeting("one")
+        self.open()
+        self.js("document.querySelector('#title').focus()")
+        with A._library.edit(mid) as m:
+            m["title"] = "Weekly"
+        A._broadcast_meeting(m)
+        spin(0.2)
+        self.js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Meta', bubbles: true}))")
+        self.js("document.querySelector('#title').blur()")
+        spin(0.3)
+        self.assertEqual(self.on_disk(mid)["title"], "Weekly")
+
+    def test_the_page_catches_up_while_a_line_is_being_saved(self):
+        """It must not go back to the line of before, or the next correction is refused."""
+        mid = self.meeting("one", "two")
+        self.open()
+        go, real = threading.Event(), A.app.view_functions["route_meeting_line"]
+        self.addCleanup(go.set)
+
+        with mock.patch.dict(A.app.view_functions, route_meeting_line=lambda mid, index: (go.wait(5), real(mid, index))[1]):
+            self.edit('[data-l="0"] p', "uno")
+            self.js("""Object.defineProperty(document, 'hidden', {value: false, configurable: true});
+                       document.dispatchEvent(new Event('visibilitychange', {bubbles: true}));""")
+            spin(0.3)
+            go.set()
+            self.until(lambda: self.texts(mid) == ["uno", "two"])
+            spin(0.3)
+            self.edit('[data-l="0"] p', "ein")
+            self.until(lambda: self.texts(mid) == ["ein", "two"])
+        self.assertEqual((self.bars(), self.lines()), ("", ["0 ein", "1 two"]))
 
     def test_the_command_key_saves_at_once(self):
         mid = self.meeting("one")

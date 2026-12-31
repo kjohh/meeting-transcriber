@@ -62,11 +62,11 @@ class Capture(AppCase):
         return [(d["ok"], d.get("why")) for d in self.sent("sys_audio")]
 
     def test_one_break_is_not_worth_a_word(self):
-        runs, heard, log, _ = self.run_helper(4, 1.2, 60)
+        runs, heard, log, _ = self.run_helper(5, 1.2, 60)
         self.assertEqual(runs, 2)
-        self.assertGreater(heard, 2.5)      # a whole second used to be lost on top of the restart
+        self.assertGreater(heard, 2.8)      # a whole second used to be lost on top of the restart
         self.assertEqual(self.said(), [(True, None), (True, None)])
-        self.assertRegex(log, r"capture ended after 1\.\d s, started=True exit=\S+ "
+        self.assertRegex(log, r"capture ended after [12]\.\d s, started=True exit=\S+ "
                               r"ERROR:output device changed \(5 a -> 7 b\)")
         self.assertEqual(log.count("system audio: clock=x"), 2)     # its notes, each on a line of its own
 
@@ -256,7 +256,7 @@ class Sessions(FakeDevices):
             self.stop()
         self.permission = "authorized"
         self.helper([0.7, "NOTE:one", 0.7, "NOTE:two", 0.7, "READY", (60, 0.1)])
-        with mock.patch.object(A, "SYS_HANG", 1.0):
+        with mock.patch.object(A, "SYS_HANG", 1.8):     # less than all three together
             self.start()
             self.wait(lambda: len(self.said()) == 2)
             self.assertEqual(self.started(), 1)
