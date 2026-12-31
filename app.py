@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import fcntl
 import io
 import json
 import logging
@@ -77,9 +78,9 @@ SYS_HANG, SYS_HANG_ASKING = 8.0, 60.0
 SYS_DROPS, SYS_DROP_WINDOW = 3, 30.0
 SYS_STEADY, SYS_REMIND = 15.0, 60.0
 # Seconds of nothing but zeros while some program plays before the user is told.
-# A call where nobody speaks looks the same, so once there has been sound in
-# this recording it takes much longer.
-SYS_SILENT, SYS_SILENT_LATER = 30, 180
+# A call where nobody speaks looks the same (someone who joined early), so not
+# at once, and once there has been sound in this recording much later.
+SYS_SILENT, SYS_SILENT_LATER = 90, 180
 
 # The microphone calls back every 100 ms, paused or not. When it hasn't for
 # MIC_QUIET seconds its device is gone, and the default one of now is opened;
@@ -367,9 +368,10 @@ _on_recording = None     # called with True / False (and whether the window may 
 
 
 def _set_quit_guard(on: bool):
-    """Ask before closing the window only while a recording is running.
-    pywebview reads `confirm_close` at close time, so flipping it here is
-    enough (a custom `closing` handler that opens a dialog deadlocks ⌘Q)."""
+    """Ask before closing the window. pywebview reads `confirm_close` at close
+    time, so flipping it here is enough (a custom `closing` handler that opens
+    a dialog deadlocks ⌘Q). _before_quit sets it from _unfinished(), which
+    knows about more than a running recording."""
     if _main_window is not None:
         _main_window.confirm_close = on
 
@@ -433,7 +435,7 @@ _buf_lock = threading.Lock()
 # _library.lock.
 _lines: list[dict] = []
 _view: list[dict] = []
-_library = meetings.MeetingStore(MEETINGS_DIR)
+_library = meetings.MeetingStore(MEETINGS_DIR, on_unsaved=lambda on: _unsaved_changed(on))
 
 # EN→ZH live translation toggle. Off by default — the user opts in per session.
 # Mirrors the config "translate" flag; set on launch and via /translate.
@@ -467,8 +469,22 @@ def _broadcast(event_type: str, data):
             pass
 
 
+# What the user has to know for as long as it is so, in the order it began. A
+# notice is a key; its words are in static/text.js, and both windows show it.
+#   mic_lost    the microphone stopped and can't be reopened
+#   sys_silent  something is playing, but nothing of it is captured
+#   not_saved   a transcript is not on disk; tried again until it is
+#   audio_lost  the recording could not be written on; the transcript goes on
+_notices: list[str] = []
+
+
 def _notice(key: str, on: bool):
-    """Something the user has to know, until it is taken back."""
+    """Turn a notice on or off. A page that connects later gets the ones that
+    are on from its first event."""
+    if on and key not in _notices:
+        _notices.append(key)
+    elif not on and key in _notices:
+        _notices.remove(key)
     _broadcast("notice", {"key": key, "on": on})
 
 
@@ -622,6 +638,7 @@ def _name_by_calendar(mid: str, ahead: float = 0.0) -> str:
             untouched = m["title"] in (meetings.default_title(m), m["event_title"])
             m["event"] = {k: event[k] for k in ("title", "start", "end", "people")} if event else {}
             m["event_title"] = m["event"].get("title", "")
+            m["event_guess"] = bool(ahead)
             if untouched:
                 m["title"] = m["event_title"] or meetings.default_title(m)
         _broadcast_meeting(m)
@@ -640,7 +657,8 @@ def _name_soon(mid: str, ahead: float = 0.0):
 
 
 def _name_the_rest():
-    """The recordings that were never looked up, newest first."""
+    """The recordings that were never looked up, or only when they had just
+    started (the app ended before they did), newest first."""
     def _do():
         for s in _library.list():
             if load_calendar() != "on":
@@ -648,7 +666,8 @@ def _name_the_rest():
             if s["kind"] != "recording" or _meeting_state(s["id"]) != "ready":
                 continue
             try:
-                known = _library.get(s["id"])["event"] is not None
+                m = _library.get(s["id"])
+                known = m["event"] is not None and not m["event_guess"]
             except Exception:
                 continue
             if not known and _name_by_calendar(s["id"]) not in ("found", "none", "unknown"):
@@ -669,10 +688,17 @@ def _event_lines(event: Optional[dict], en: bool, title: str) -> list[tuple[str,
     return [r for r in rows if r[1]]
 
 
+def _title(m: dict, en: bool) -> str:
+    """The title for an export. One that nobody chose is in Chinese on disk;
+    the page shows it in the language of the interface as well."""
+    default = m["kind"] == "recording" and m["title"] == meetings.default_title(m)
+    return re.sub(r"^會議 (?=\d{4}-)", "Meeting ", m["title"]) if en and default else m["title"]
+
+
 def _about(m: dict, en: bool) -> list[tuple[str, str]]:
     minutes = max(1, round((m.get("duration") or 0) / 60))
     vocab = (", " if en else "、").join(_vocab_lines())
-    return [("Meeting" if en else "會議", m["title"]),
+    return [("Meeting" if en else "會議", _title(m, en)),
             ("Time" if en else "時間", m["started"].replace("T", " ")[:16]),
             ("Length" if en else "長度", f"{minutes} min" if en else f"{minutes} 分鐘"),
             *_event_lines(_calendar_event(m)[1], en, m["title"]),
@@ -746,10 +772,13 @@ def format_transcript(lines: list[dict], fmt: str, meeting: Optional[dict] = Non
     start time go into the Markdown header."""
     if fmt != "md":
         return "\n".join(_format_line(l, _who(l, meeting)) for l in lines)
-    about = [f"- 會議時間：{meeting['started'].replace('T', ' ')[:16]}"] if meeting else []
-    out = [f"# {meeting['title'] if meeting else '會議逐字稿'}", "", *about,
-           f"- 匯出時間：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
-           f"- 段數：{sum(1 for l in lines if l.get('tag') != 'dropped')}", ""]
+    en = load_look()["lang"] == "en"
+    rows = [("Exported" if en else "匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            ("Lines" if en else "段數", sum(1 for l in lines if l.get("tag") != "dropped"))]
+    if meeting:
+        rows.insert(0, ("Meeting time" if en else "會議時間", meeting["started"].replace("T", " ")[:16]))
+    out = [f"# {_title(meeting, en) if meeting else 'Transcript' if en else '會議逐字稿'}", "",
+           *(f"- {k}{': ' if en else '：'}{v}" for k, v in rows), ""]
     for l in lines:
         head = f"**{l.get('ts', '')}**"
         tag = l.get("tag", "")
@@ -786,10 +815,87 @@ def save_export_format(fmt: str):
 _pending_draft: list[str] = []
 
 
-def open_library():
+# Seconds between attempts to write what a full disk refused.
+SAVE_RETRY = 10.0
+
+
+def _unsaved_changed(on: bool):
+    """The library has a transcript it can't write, or none any more. Called
+    under its lock."""
+    _notice("not_saved", on)
+    if on:
+        threading.Thread(target=_retry_saves, args=(_library,), daemon=True, name="save-retry").start()
+
+
+def _retry_saves(library: meetings.MeetingStore):
+    time.sleep(SAVE_RETRY)
+    while library.retry():
+        time.sleep(SAVE_RETRY)
+
+
+# Held for as long as this process lives, see claim_data_folder().
+_data_lock = None
+
+
+def claim_data_folder(wait: float = 2.0) -> Optional[bool]:
+    """One copy of the app at a time may work on the data folder: a second one
+    would take the meeting being recorded for one that crashed, and convert and
+    delete its audio while it is written. True: it is ours, until this process
+    ends in whatever way (macOS lets go of the lock then). False: another copy
+    has it. None: can't tell, not every kind of volume has locks.
+    *wait*: a copy that is just quitting may need a moment."""
+    global _data_lock
+    until = time.monotonic() + wait
+    try:
+        f = open(os.path.join(_user_data_dir(), ".lock"), "a+")
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    f.close()
+                    return False
+                time.sleep(0.1)
+    except OSError as e:
+        log.warning("the data folder can't be locked: %s", e)
+        return None
+    _data_lock = f
+    try:
+        f.truncate(0)
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass            # a full disk; only bring_up_other_copy() needs it
+    return True
+
+
+def bring_up_other_copy():
+    """Show the copy that has the data folder, instead of starting this one."""
+    try:
+        with open(os.path.join(_user_data_dir(), ".lock")) as f:
+            pid = int(f.read())
+        import AppKit
+        other = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if other is None:
+            return
+        other.unhide()          # while recording its window is put away
+        other.activateWithOptions_(AppKit.NSApplicationActivateAllWindows
+                                   | AppKit.NSApplicationActivateIgnoringOtherApps)
+        # macOS may refuse one app that activates another; opening it always works.
+        if _is_frozen_bundle() and other.bundleURL() is not None:
+            subprocess.run(["open", str(other.bundleURL().path())], timeout=10)
+    except Exception as e:
+        print(f"NOTE: could not show the running copy: {e}", file=sys.stderr)
+
+
+def open_library(alone: bool = True):
     """At launch, before the page loads: move the old draft in, close meetings
-    a crash left open, and leave the slow part (audio) to a thread."""
+    a crash left open, and leave the slow part (audio) to a thread. Not without
+    the lock on the data folder: what looks left behind may be in use."""
     global _pending_draft
+    if not alone:
+        return
     try:
         _library.migrate_draft(DRAFT_FILE)
     except Exception:
@@ -826,6 +932,20 @@ def _mark_unsaved(on: bool):
             _library.save(m)
 
 
+def _unfinished() -> str:
+    """What would be lost or cut short if the app ended now, the worst first:
+    a key of QUIT_WORDS, or ""."""
+    if _library.unsaved():
+        return "unsaved"
+    if _recording:
+        return "recording"
+    if _finishing:
+        return "finishing"
+    if _uploading:
+        return "uploading"
+    return "retranscribing" if _retranscribe["active"] else ""
+
+
 def _meeting_state(mid: str) -> str:
     """What this process is doing with a meeting right now."""
     session = _session
@@ -849,9 +969,12 @@ def _meeting_summary(m: dict) -> dict:
 
 
 def _broadcast_meeting(m: dict):
-    """Tell the page that a meeting is new or has changed (not its lines)."""
+    """Tell the page that a meeting is new or has changed (not its lines).
+    Background work may still hold one that the user has deleted: the page
+    would list it again."""
     with _library.lock:
-        _broadcast("meeting", _meeting_summary(m))
+        if _library.exists(m["id"]):
+            _broadcast("meeting", _meeting_summary(m))
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -1828,12 +1951,14 @@ class RecordingTrack:
             with _library.lock:
                 self._meeting["clock"].append([round(self.origin / SAMPLE_RATE, 2), round(epoch, 2)])
                 _library.save(self._meeting)
+            if len(self._meeting["clock"]) == 1:    # before this there is no time to look up
+                _name_soon(self._meeting["id"], CALENDAR_AHEAD)
 
     def _failed(self, e: Exception) -> None:
         """Out of disk space or the like: the transcript goes on without it."""
         log.error("recording to disk stopped: %s", e)
         self._writer = None  # what is on disk so far is kept
-        _set_status("⚠ 無法寫入錄音檔，這場會議接下來只保留逐字稿。")
+        _notice("audio_lost", True)     # until the next recording or upload
 
 
 @dataclass
@@ -1867,6 +1992,10 @@ class ChunkInfo:
     offset: float           # seconds on the meeting's timeline of its first sample
     mic: np.ndarray
     sys: np.ndarray
+    # As they were when it was spoken; the user may have changed them since.
+    # "": as they are now.
+    language: str = ""
+    backend: str = ""
 
 
 _session: Optional[Session] = None
@@ -1880,6 +2009,7 @@ def _begin_session(language: str, backend: str) -> Session:
         kind="recording", language=language, backend=backend, sys_speech=0.0, unsaved=True,
         model=resolve_local_model(language)[0] if backend == "local" else load_cloud_model())
     keep = load_audio_retention() != "off"
+    _notice("audio_lost", False)
     track = RecordingTrack(m, os.path.join(_library.dir(m["id"]), meeting_audio.WAV) if keep else None)
     with _library.lock:
         if track.on_disk:
@@ -1934,17 +2064,14 @@ def _note_system_audio(lost: bool):
     with _library.lock:
         m = session.meeting
         if not lost and m["sys_lost_at"] is not None:
-            m.setdefault("sys_gaps", []).append([m["sys_lost_at"], at])
+            m["sys_gaps"].append([m["sys_lost_at"], at])
         m["sys_lost_at"] = at if lost else None
-        try:
-            _library.save(m)
-        except OSError as e:    # the capture must not end over a full disk
-            log.warning("could not save the meeting: %s", e)
+        _library.save(m)
 
 
 def _without_system_audio(m: dict, at: float) -> bool:
     return (m["sys_lost_at"] is not None and at >= m["sys_lost_at"]
-            or any(a <= at < b for a, b in m.get("sys_gaps", ())))
+            or any(a <= at < b for a, b in m["sys_gaps"]))
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
@@ -1977,7 +2104,7 @@ def events():
     def generate():
         try:
             # send initial state on connect
-            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
+            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe),'notices':list(_notices)})}\n\n"
             while True:
                 try:
                     event = q.get(timeout=25)
@@ -2078,9 +2205,11 @@ def route_start():
 
     with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
         last = _session if not _recording else None
-    if last and (last.meeting["language"], last.meeting["backend"]) != (language, backend):
+    if last and ((last.meeting["language"], last.meeting["backend"]) != (language, backend)
+                 or backend == "local" and last.meeting["model"] != alias):
         # Its last chunks need the old language and model: let them finish
         # before both change. With the same settings there is no need to wait.
+        # (Same language, other model: a better one has just been downloaded.)
         last.wait_drained()
 
     with _lifecycle_lock:
@@ -2141,7 +2270,7 @@ def route_start():
             _broadcast("state", {"recording": False, "paused": False})
             log.exception("mic stream failed to start")
             _set_status("無法使用麥克風")
-            return jsonify({"ok": False, "error": f"無法使用麥克風，請確認系統設定中已允許 Meeting Transcriber 使用麥克風。（{e}）"})
+            return jsonify({"ok": False, "error": f"無法使用麥克風。請確認有接上麥克風，而且系統設定中已允許 Meeting Transcriber 使用。（{e}）"})
 
         session = _session = _begin_session(language, backend)
         _mic_thread = threading.Thread(target=_mic_supervisor, args=(session.stop,), daemon=True)
@@ -2188,7 +2317,6 @@ def route_start():
         _start_caffeinate()
 
     _broadcast_meeting(session.meeting)
-    _name_soon(session.meeting["id"], CALENDAR_AHEAD)
     # Tell the UI when the bundled small model is standing in, so it can say
     # the better model is coming (and will be used from the next meeting).
     return jsonify({"ok": True, "fallback_model": using_fallback, "meeting": session.meeting["id"]})
@@ -2237,7 +2365,7 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
     audio = _mix_buffers(sa, ma)
     if len(audio) > SAMPLE_RATE // 2:
         _queue_chunk(audio, "flush", "flush chunk", time.time() - len(audio) / SAMPLE_RATE,
-                     ChunkInfo(session, offset, ma, sa) if session else None)
+                     ChunkInfo(session, offset, ma, sa, _language, _backend) if session else None)
 
 
 @app.route("/stop", methods=["POST"])
@@ -2266,11 +2394,12 @@ def route_stop():
                 t.join(max(0.0, until - time.monotonic()))
                 if t.is_alive():
                     log.warning("stop: an audio device is slow to let go, not waiting for it")
+        # In this order, so that at no moment it looks as if nothing were going on.
+        if session is not None:
+            _finishing.add(session.meeting["id"])
         _recording = False
         _paused = False
         _chunk_worker_thread = None
-        if session is not None:
-            _finishing.add(session.meeting["id"])
 
         # Its final flush needs a moment. Waited for in here, so that the next
         # /start can't clear the buffers it is reading.
@@ -2330,6 +2459,8 @@ def route_upload():
     with _library.lock:
         _uploading.add(meeting["id"])
         _view.append(meeting)
+    if not _recording:
+        _notice("audio_lost", False)
     _broadcast_meeting(meeting)
 
     def _on_lines(lines: list[dict]):
@@ -2404,6 +2535,7 @@ def _keep_upload(meeting: dict, wav: str) -> str:
         os.replace(dest + ".part", dest)   # audio.wav is never half a file
     except OSError as e:
         log.warning("upload's audio not kept: %s", e)
+        _notice("audio_lost", True)
         return wav if os.path.exists(wav) else dest + ".part"
     with _library.lock:
         meeting["audio"] = {"file": meeting_audio.WAV, "channels": 1,
@@ -2519,9 +2651,12 @@ def route_language():
     lang = (request.json or {}).get("language", "auto")
     if lang not in ("auto", "zh", "en"):
         return jsonify({"ok": False, "error": "bad language"})
-    if _recording and _backend == "local" and lang != _language:
-        return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
-    _language = lang
+    # A /stop under way is still cutting its last chunk, which takes note of
+    # the language it was spoken in (ChunkInfo).
+    with _lifecycle_lock:
+        if _recording and _backend == "local" and lang != _language:
+            return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
+        _language = lang
     _save_setting("language", lang)
     return jsonify({"ok": True, "language": lang})
 
@@ -2688,6 +2823,17 @@ def _no_such_meeting(_):
     return jsonify({"ok": False, "error": "找不到這場會議"}), 404
 
 
+@app.errorhandler(meetings.MeetingDamaged)
+def _damaged_meeting(_):
+    return jsonify({"ok": False, "error": "這場會議的檔案損壞，讀不出內容"}), 409
+
+
+@app.errorhandler(meetings.NotSaved)
+def _not_saved(e):
+    log.warning("change not saved: %s", e)
+    return jsonify({"ok": False, "error": "存不進磁碟，可能是空間不夠"}), 507
+
+
 @app.route("/meetings")
 def route_meetings():
     return jsonify({"ok": True, "meetings": [_meeting_summary(s) for s in _library.list()]})
@@ -2747,11 +2893,24 @@ def _busy(mid: str):
 
 @app.route("/meetings/<mid>/lines/<int:index>", methods=["PATCH"])
 def route_meeting_line(mid, index):
-    with _library.edit(mid) as m:
-        if index >= len(m["lines"]):
+    """Change "text" and/or "tr" of a line. "was" is the line as the caller
+    knows it, {"text", "tr", "start"} or some of these: if it reads differently
+    by now (transcribed again meanwhile), nothing is written and the answer is
+    409. Without "was" the caller vouches for the index, and the last one wins."""
+    data = request.get_json(silent=True) or {}
+    was = data.get("was")
+    if was is not None and not (isinstance(was, dict) and was and set(was) <= {"text", "tr", "start"}):
+        return jsonify({"ok": False, "error": "bad was"}), 400
+    with _library.lock:
+        lines = _library.get(mid)["lines"]
+        line = lines[index] if index < len(lines) else None
+        if was is not None and (line is None or any(line[k] != v for k, v in was.items())):
+            return jsonify({"ok": False, "error": "這一句的內容已經換過，沒有改到"}), 409
+        if line is None:
             return jsonify({"ok": False, "error": "index out of range"}), 404
-        line = m["lines"][index]
-        _edit_line(line, request.get_json(silent=True) or {})
+        with _library.edit(mid) as m:
+            line = m["lines"][index]
+            _edit_line(line, data)
     return jsonify({"ok": True, "line": line})
 
 
@@ -2806,16 +2965,23 @@ def route_calendar():
 
 
 def _export_name(m: dict, fmt: str) -> str:
-    return re.sub(r'[/:\\\x00-\x1f]+', "-", m["title"]).strip(" .-")[:80] + f".{fmt}"
+    def usable(title):
+        return re.sub(r'[/:\\\x00-\x1f]+', "-", title).strip(" .-")[:80]
+
+    en = load_look()["lang"] == "en"
+    # Of "..." nothing is left, and ".md" would be a hidden file.
+    return (usable(_title(m, en)) or usable(_title({**m, "title": meetings.default_title(m)}, en))) + f".{fmt}"
 
 
 @app.route("/meetings/<mid>/audio")
 def route_meeting_audio(mid):
     """The recording, with Range support: <audio> in WKWebView asks for the
-    first two bytes to see whether it can seek, and won't play otherwise."""
-    m = _library.get(mid)
+    first two bytes to see whether it can seek, and won't play otherwise.
+    ?file= is the one the caller has begun with. After the conversion the same
+    ranges are other bytes, so that one is gone then, not replaced unnoticed."""
+    m = _library.look(mid)
     path = meeting_audio.path_of(_library, m)
-    if path is None:
+    if path is None or request.args.get("file", os.path.basename(path)) != os.path.basename(path):
         return jsonify({"ok": False, "error": "這場會議沒有錄音檔"}), 404
     if _meeting_state(mid) in ("recording", "paused", "finishing"):
         return jsonify({"ok": False, "error": "這場會議還在錄音"}), 409
@@ -2855,7 +3021,7 @@ def route_retranscribe(mid):
     if backend == "cloud" and not key:
         return jsonify({"ok": False, "error": "雲端模式需要 Groq 金鑰，或切換到本機模式。"}), 400
     with _library.lock:
-        m = _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
         if _retranscribe["active"]:
@@ -2879,9 +3045,10 @@ def route_retranscribe_cancel(mid):
 
 @app.route("/meetings/<mid>/versions")
 def route_versions(mid):
-    """Transcripts replaced by a re-transcription, newest first."""
-    _library.get(mid)
-    return jsonify({"ok": True, "versions": _library.versions(mid)})
+    """Transcripts replaced by a re-transcription or by going back to another
+    one, newest first. "current": reads the same as the meeting does now."""
+    now = _library.look(mid)["lines"]
+    return jsonify({"ok": True, "versions": [{**v, "current": v["lines"] == now} for v in _library.versions(mid)]})
 
 
 @app.route("/meetings/<mid>/versions/<vid>/restore", methods=["POST"])
@@ -2889,10 +3056,11 @@ def route_version_restore(mid, vid):
     """Bring an earlier transcript back. The current one becomes a version, so
     this can be undone the same way."""
     with _library.lock:
-        _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
-        _swap_lines(mid, lambda: _library.restore_version(mid, vid))
+        fields = meeting_audio.rebuilt(_library, m)
+        _swap_lines(mid, lambda: _library.restore_version(mid, vid, **fields))
         m = _library.snapshot(mid)
     _broadcast_meeting(m)
     return jsonify({"ok": True, "meeting": {**_meeting_summary(m), "lines": m["lines"]}})
@@ -3654,7 +3822,7 @@ def _build_prompt(vocab: str) -> str:
         parts.append(chain)
     if vocab:
         parts.append(vocab)
-    if _language == "zh":
+    if _spoken == "zh":
         parts.append(_BILINGUAL_PROMPT)
     prompt = " ".join(parts).strip()
     if len(prompt) > PROMPT_MAX_CHARS:
@@ -4172,7 +4340,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
 
         n = len(mixed)
         _queue_chunk(mixed, reason, "chunk", started,
-                     ChunkInfo(session, offset, ma[:n], sa[:n]) if session else None)
+                     ChunkInfo(session, offset, ma[:n], sa[:n], _language, _backend) if session else None)
         _broadcast("queue", _transcribe_queue.qsize())
 
 
@@ -4406,16 +4574,23 @@ def _hear(info: Optional[ChunkInfo]) -> Optional[speakers.Activity]:
         return None
 
 
+# Language of the chunk being transcribed. Only _transcribe sets it, and only the
+# one consumer thread is ever in there. Not _language: that is for what is being
+# recorded, or for the next recording, while the last chunks still wait.
+_spoken = "zh"
+
+
 def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
                 info: Optional[ChunkInfo] = None):
     """Transcribe *audio*, dispatching to cloud (Groq) or local (whisper.cpp)
-    based on `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
+    as the chunk says, or else `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
     overlap → boundary dedup runs; everything else has no seam). *started* is
     the epoch time of the first sample; a line is stamped with the moment
     speech begins, not with when its transcription happens to run. A chunk
     becomes one line, or several when the speaker changes in it."""
-    global _transcribing
+    global _transcribing, _spoken
 
+    _spoken = info and info.language or _language
     act = _hear(info)
     # Whisper makes text up when there is nothing to transcribe (it can even
     # print its own prompt), so a chunk without speech is never sent.
@@ -4447,7 +4622,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
     prompt = _build_prompt(vocab)
 
     try:
-        if _backend == "local":
+        if (info and info.backend or _backend) == "local":
             tr = _transcribe_local(audio, prompt)
         else:
             tr = _transcribe_cloud(audio, api_key, prompt)
@@ -4455,7 +4630,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
         # Whether there is anything real in the chunk is judged on all of it,
         # before it is split: a short answer that would look like a stock
         # phrase on its own ("OK.") is fine inside a conversation.
-        text = _drop_hallucinations((tr.text or "").strip(), _language)
+        text = _drop_hallucinations((tr.text or "").strip(), _spoken)
         if text and _is_loop_hallucination(text):
             # The whole chunk is a repetition-loop hallucination (e.g. the
             # classic "…用途,…用途,…用途" on near-silent audio). Drop it entirely
@@ -4474,7 +4649,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
             else:
                 for run in runs:
                     run.text = _NONSPEECH_MARK_RE.sub('', run.text)
-                    if _language == "en":
+                    if _spoken == "en":
                         run.text = _strip_cjk_drift(run.text)
                 runs = [run for run in runs if not _is_boilerplate(run.text.strip())]
             lines = []
@@ -4558,8 +4733,8 @@ def _transcribe_cloud(audio: np.ndarray, api_key: str, prompt: str) -> Transcrip
             wf.writeframes((audio * 32767).astype(np.int16).tobytes())
 
         kwargs: dict = dict(model=load_cloud_model(), response_format="verbose_json")
-        if _language != "auto":
-            kwargs["language"] = _language
+        if _spoken != "auto":
+            kwargs["language"] = _spoken
         if prompt:
             kwargs["prompt"] = prompt
 
@@ -4578,7 +4753,7 @@ def _transcribe_local(audio: np.ndarray, prompt: str) -> Transcript:
     worker = _local_worker
     if worker is None:
         raise RuntimeError("Local worker not started — was /start called with backend=local?")
-    return worker.transcribe(audio, _language, prompt)
+    return worker.transcribe(audio, _spoken, prompt)
 
 
 # ─── Upload (whole-file) transcription ──────────────────────────────────────────
@@ -4716,12 +4891,13 @@ class Cancelled(Exception):
 
 
 def transcribe_file(wav: str, backend: str, api_key: str, language: str, on_lines, on_progress,
-                    piece_seconds: float = UPLOAD_SEGMENT_SECONDS, sys_lost_at: Optional[float] = None,
+                    piece_seconds: float = UPLOAD_SEGMENT_SECONDS, no_sys=lambda at: False,
                     cancelled=lambda: False, on_wait=lambda: None) -> Optional[speakers.SourceLabeler]:
     """Transcribe a whole 16 kHz WAV in pieces, calling on_lines([line, …])
     after each and on_progress(done, total). A stereo file is one of our own
     recordings (mic left, system audio right): its lines get a source, and the
-    returned labeler knows how much remote speech there was."""
+    returned labeler knows how much remote speech there was. *no_sys*(seconds):
+    was the system audio missing there, so that nobody knows who spoke?"""
     total = max(1, int(np.ceil(wav_duration(wav) / piece_seconds)))
     labeler, mixer, prev = None, None, ""
     on_progress(0, total)
@@ -4752,7 +4928,7 @@ def transcribe_file(wav: str, backend: str, api_key: str, language: str, on_line
                                                          int((seg.end + 1) * SAMPLE_RATE / VAD_FRAME) + 1]) > 0]
             lines = _file_lines(tr, offset, language, api_key, act, frames)
             for l in lines:
-                if sys_lost_at is not None and l["start"] >= sys_lost_at:
+                if no_sys(l["start"]):
                     l["source"] = speakers.UNKNOWN
             on_lines(lines)
             prev = " ".join(l["text"] for l in lines)
@@ -4789,27 +4965,45 @@ class StoredMixer:
         return out / peak if peak > 1.0 else out
 
 
+def _worker_wanted() -> bool:
+    """Does a recording need the local worker: one that is running, or one
+    whose last chunks are still being transcribed? Hold _lifecycle_lock: /stop
+    has ended the one a moment before it notes the other."""
+    return _backend == "local" and bool(_recording or _finishing)
+
+
+def _worker_for_file(language: str) -> Optional["LocalWhisperWorker"]:
+    """The worker with the model for *language*, or None while a recording
+    needs it. In one step, or a recording could start between looking and
+    changing the model, and get the wrong one."""
+    with _lifecycle_lock:
+        if _worker_wanted():
+            return None
+        _, model_path = resolve_local_model(language)
+        if model_path is None:
+            raise RuntimeError("找不到語音模型，請重新安裝 App。")
+        return _ensure_local_worker(model_path)
+
+
 def _transcribe_when_free(audio: np.ndarray, language: str, prompt: str, cancelled, on_wait) -> Transcript:
     """Local transcription for a file. There is one local worker and a live
-    recording comes first: wait while one is running, and if one starts in the
+    recording comes first: wait while it needs it, and if one starts in the
     middle and takes the worker away (another model), do this piece again."""
     while True:
         waited = False
-        while _recording and _backend == "local":
+        while (worker := _worker_for_file(language)) is None:
             if cancelled():
                 raise Cancelled()
             if not waited:
                 on_wait()
                 waited = True
             time.sleep(0.5)
-        _, model_path = resolve_local_model(language)
-        if model_path is None:
-            raise RuntimeError("找不到語音模型，請重新安裝 App。")
         try:
-            return _ensure_local_worker(model_path).transcribe(audio, language, prompt)
+            return worker.transcribe(audio, language, prompt)
         except RuntimeError:
-            if not (_recording and _backend == "local"):
-                raise
+            with _lifecycle_lock:
+                if not _worker_wanted():
+                    raise
 
 
 LINE_SECONDS = CHUNK_DURATION     # a line of a file is at most about this long
@@ -4895,7 +5089,7 @@ def _retranscribe_meeting(mid: str, backend: str, language: str, key: str):
         labeler = transcribe_file(
             wav, backend, key, language, lines.extend,
             lambda done, total: _retranscribe_event(state="running", done=done, total=total),
-            piece_seconds=RETRANSCRIBE_PIECE[backend], sys_lost_at=m["sys_lost_at"],
+            piece_seconds=RETRANSCRIBE_PIECE[backend], no_sys=lambda at: _without_system_audio(m, at),
             cancelled=_retranscribe_cancel.is_set,
             on_wait=lambda: _retranscribe_event(state="waiting"))
         if _retranscribe_cancel.is_set():
@@ -4911,6 +5105,7 @@ def _retranscribe_meeting(mid: str, backend: str, language: str, key: str):
                    "model": resolve_local_model(language)[0] if backend == "local" else CLOUD_MODEL_BATCH}
         if labeler is not None:
             changes["sys_speech"] = round(labeler.sys_speech, 2)
+        changes.update(meeting_audio.rebuilt(_library, m))
         _swap_lines(mid, lambda: _library.replace_lines(mid, lines, **changes))
         _retranscribe_event(active=False, state="done")
     except Cancelled:
@@ -5024,6 +5219,40 @@ UI_LOCALIZATION_EN = {
     "cocoa.menu.paste": "Paste",
     "cocoa.menu.selectAll": "Select All",
 }
+# The question, and the button that goes on instead, for each _unfinished().
+QUIT_WORDS = {
+    "zh": {
+        "unsaved": ("有逐字稿還沒存到磁碟，可能是空間不夠。現在結束 App，沒存到的內容會不見。確定要結束嗎？", "先不結束"),
+        "recording": (UI_LOCALIZATION["global.quitConfirmation"], UI_LOCALIZATION["global.cancel"]),
+        "finishing": ("會議的最後幾句還在轉錄。現在結束 App，那幾句不會出現在逐字稿裡。確定要結束嗎？", "等它轉完"),
+        "uploading": ("匯入的檔案還在轉錄。現在結束 App，只會留下已經轉好的部分。確定要結束嗎？", "繼續轉錄"),
+        "retranscribing": ("還在重新轉錄。現在結束 App，會保留原本的逐字稿，這次重轉的不會留下。確定要結束嗎？", "繼續轉錄"),
+    },
+    "en": {
+        "unsaved": ("Part of a transcript is not on disk yet, perhaps because the disk is full. If you quit now, "
+                    "that part is lost. Quit anyway?", "Don’t quit"),
+        "recording": (UI_LOCALIZATION_EN["global.quitConfirmation"], UI_LOCALIZATION_EN["global.cancel"]),
+        "finishing": ("The last lines of the meeting are still being transcribed. If you quit now, they will be "
+                      "missing from the transcript. Quit anyway?", "Wait for them"),
+        "uploading": ("Your file is still being transcribed. If you quit now, only what is done so far is kept. "
+                      "Quit anyway?", "Keep going"),
+        "retranscribing": ("A meeting is still being transcribed again. If you quit now, it keeps the transcript "
+                           "it has. Quit anyway?", "Keep going"),
+    },
+}
+
+
+class WindowWords(dict):
+    """The window's strings for pywebview. It reads the question it asks before
+    quitting before it tells anyone that the user wants to quit, so that one is
+    worked out as it is read."""
+
+    def __getitem__(self, key):
+        if key in ("global.quitConfirmation", "global.cancel") and (what := _unfinished()):
+            return QUIT_WORDS[load_look()["lang"]][what][key == "global.cancel"]
+        return super().__getitem__(key)
+
+
 # Our own menus.
 MENU_EN = {
     "檢查更新…": "Check for Updates…",
@@ -5056,13 +5285,20 @@ if __name__ == "__main__":
     # function, because spawn always re-executes the main module.
     mp.freeze_support()
 
+    # Before anything is read or written: see claim_data_folder().
+    alone = claim_data_folder()
+    if alone is False:
+        bring_up_other_copy()
+        sys.exit(0)
+
     import webview
 
     setup_logging()
     threading.Thread(target=preload_api_key, daemon=True).start()
-    cleanup_orphan_tempfiles()
-    open_library()
-    reap_orphan_audio_taps()
+    if alone:
+        cleanup_orphan_tempfiles()
+        reap_orphan_audio_taps()
+    open_library(bool(alone))
     _translate_enabled = load_translate()  # restore the toggle from config
     _language = load_language()
 
@@ -5072,6 +5308,7 @@ if __name__ == "__main__":
     # /stop already cleans these up on the happy path — this catches the
     # paths where /stop never fires.
     def _shutdown_cleanup():
+        _library.retry()        # the last chance for what a full disk refused
         _stop_caffeinate()
         if _swift_proc is not None:
             _terminate_process(_swift_proc, "coreaudio_tap", soft_timeout=1.0)
@@ -5275,6 +5512,10 @@ if __name__ == "__main__":
         mainwindow.dress(window.native, on_away=lambda _away: _which_window())
     window.events.before_show += _dress
 
+    def _words():           # there from here on, and not handed out yet
+        window.localization = WindowWords(window.localization)
+    window.events.initialized += _words
+
     # The bar that floats over the call while recording. It is there exactly
     # while the window is not. All of this runs on the main thread.
     import strip
@@ -5307,6 +5548,8 @@ if __name__ == "__main__":
         AppHelper.callAfter(mainwindow.back)
 
     def _before_quit():
+        _library.retry()
+        _set_quit_guard(bool(_unfinished()))
         if window.confirm_close:
             _front()            # the question belongs to a window one can see
     window.events.closing += _before_quit

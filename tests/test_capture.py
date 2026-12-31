@@ -305,7 +305,7 @@ class Sessions(FakeDevices):
 
     def test_denied_stays_said_until_there_is_sound(self):
         self.permission = "denied"
-        self.helper(["READY", (1, 0.0), "SILENT 30", (1, 0.0), (60, 0.1)])
+        self.helper(["READY", (1, 0.0), "SILENT 90", (1, 0.0), (60, 0.1)])
         self.start()
         self.wait(self.started)
         time.sleep(1.5)
@@ -316,11 +316,11 @@ class Sessions(FakeDevices):
         self.stop()
 
     def test_only_zeros_while_something_plays(self):
-        self.helper(["READY", (0.3, 0.0), "SILENT 30", (0.5, 0.0), "SILENT 60", (0.5, 0.0), (0.5, 0.1),
-                     "SILENT 30", (0.5, 0.0), "SILENT 180", (60, 0.0)])
+        self.helper(["READY", (0.3, 0.0), "SILENT 60", (0.5, 0.0), "SILENT 90", (0.5, 0.0), (0.5, 0.1),
+                     "SILENT 90", (0.5, 0.0), "SILENT 180", (60, 0.0)])
         self.start()
         self.wait(lambda: len(self.silent()) == 3)
-        self.assertEqual(self.silent(), [True, False, True])    # after sound, 30 s is just a quiet call
+        self.assertEqual(self.silent(), [True, False, True])    # after sound, 90 s is just a quiet call
         self.stop()
         self.assertEqual(self.silent()[3:], [False])
         self.assertEqual(self.said(), [(True, None)])

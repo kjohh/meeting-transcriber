@@ -37,15 +37,22 @@ const S = {
   lang: 'zh', backend: 'local', tr: false, vocab: '', hasKey: false,
   cloudModel: '', zhModel: 'breeze-q8', format: 'txt', show: 'notch', keep: 'keep', palette: 'mist',
   models: {}, download: null, usage: null, version: '',
-  re: {active: false}, upload: null, versions: 0, doing: null,
+  re: {active: false}, upload: null, versions: [], doing: null,
   exp: {translation: true, details: false, brief: false}, bars: {},
+  notes: [], kept: [],                  // notices of the server; typed text that could not be saved
 };
 const find = id => S.list.find(m => m.id === id);
 const isLive = id => !!S.rec && S.rec.id === id;
 
 /* ── motion ── */
 const OUT = 'cubic-bezier(.2,.8,.2,1)', still = Aurora.still;
-const anim = (e, frames, o) => still.matches ? {finished: Promise.resolve(), cancel() {}} : e.animate(frames, {easing: OUT, fill: 'backwards', ...o});
+/* While the window is away (recording) animations stand still and never
+   finish, so nothing may wait for one longer than it takes. */
+const anim = (e, frames, o) => {
+  if (still.matches || document.hidden) return {finished: Promise.resolve(), cancel() {}};
+  const a = e.animate(frames, {easing: OUT, fill: 'backwards', ...o});
+  return {get finished() { return Promise.race([a.finished, later((o.delay || 0) + o.duration + 60)]); }, cancel: () => a.cancel()};
+};
 const rise = (els, delay = 0) => els.slice(0, 16).forEach((e, i) => anim(e, [{opacity: 0, transform: 'translateY(9px)'}, {opacity: 1, transform: 'none'}], {duration: 420, delay: delay + i * 22}));
 /* Re-ordered lists: what stays slides from where it was, what is new fades in. */
 function flip(box, key, change) {
@@ -82,6 +89,7 @@ const mark = s => { const i = S.q ? s.toLowerCase().indexOf(S.q.toLowerCase()) :
 function under(m, hit) {
   if (isLive(m.id)) return `<span><i class="live-dot"></i>${tx(S.rec.paused ? 'paused' : 'recording')}</span>`;
   if (working(m)) return '<span><i class="sk wk"></i></span>';
+  if (m.damaged) return `<span>${tx('dmg')}</span>`;
   if (hit?.snippet) { const i = hit.snippet.toLowerCase().indexOf(S.q.toLowerCase()); return `<span>${mark((i > 10 ? '…' : '') + hit.snippet.slice(Math.max(0, i - 8), i + 40))}</span>`; }
   return `<span>${timeOf(m)}　${lengthOf(m)}</span>`;
 }
@@ -132,52 +140,97 @@ const lineHTML = (l, i) => {
   return `<div class="l" data-l="${i}"><time>${at}</time><span class="who ${who}" ${who ? '' : 'style="visibility:hidden"'}>${who ? tx(who) : ''}</span><div><p contenteditable="plaintext-only" spellcheck="false" data-e="text">${esc(l.text)}</p>${l.tr ? `<p class="y" contenteditable="plaintext-only" spellcheck="false" data-e="tr">${esc(l.tr)}</p>` : ''}</div></div>`;
 };
 const waitingHTML = () => [82, 58].map(w => `<div class="l wait"><time></time><span class="who" style="visibility:hidden"></span><div><div class="sk" style="width:${w}%"></div></div></div>`).join('');
-const blankHTML = (h, p) => `<div class="blank"><div><h2>${esc(h)}</h2><p>${esc(p || '')}</p></div></div>`;
+const blankHTML = (h, p, more) => `<div class="blank"><div><h2>${esc(h)}</h2><p>${esc(p || '')}</p></div>${more || ''}</div>`;
 
+let shown = {name: '', title: ''};      // what the title field was last given, and the title it stands for
 function drawHead() {
-  const m = S.m;
-  $('#title').value = m ? nameOf(m) : '';
-  $('#title').disabled = !m;
-  $('#meta').textContent = m ? [`${dayOf(m)} ${timeOf(m)}`, isLive(m.id) ? '' : lengthOf(m), m.kind === 'recording' && m.in_person && !isLive(m.id) ? tx('room') : '', m.interrupted ? tx('interrupted') : ''].filter(Boolean).join('　') : '';
+  const m = S.m, t = $('#title');
+  if (document.activeElement !== t) { shown = {name: m ? nameOf(m) : '', title: m?.title}; t.value = shown.name; }
+  t.disabled = !m || !!m.damaged;
+  $('#meta').textContent = m ? [`${dayOf(m)} ${timeOf(m)}`, isLive(m.id) || m.damaged ? '' : lengthOf(m), m.kind === 'recording' && m.in_person && !isLive(m.id) ? tx('room') : '', m.interrupted ? tx('interrupted') : ''].filter(Boolean).join('　') : '';
   $('#expb').hidden = $('#more').hidden = !m;
   $('#expb').disabled = !m || !m.lines.length || working(m) && m.state !== 'retranscribing';
 }
 function drawLines(first) {
+  if (editing()) { stale = true; return; }                // see leaveLine()
   const m = S.m, box = $('#lines');
   $('#script').classList.toggle('nolabel', !m || m.in_person !== false);
   if (!m) box.innerHTML = S.list.length ? '' : blankHTML(tx('noneYet'), tx('noneYetP'));
   else if (m.lines.length) box.innerHTML = m.lines.map(lineHTML).join('') + (m.state === 'finishing' || m.state === 'transcribing' ? waitingHTML() : '');
   else if (isLive(m.id)) box.innerHTML = blankHTML(tx('wait'));
   else if (working(m)) box.innerHTML = waitingHTML();
+  else if (m.damaged) box.innerHTML = blankHTML(tx('dmgH'), tx('dmgP') + (m.has_audio ? tx('dmgA') : ''), m.has_audio && `<button class="btn p" data-a="retr">${tx('dmgB')}</button>`);
   else box.innerHTML = blankHTML(tx('noLines'));
   box.style.height = box.querySelector('.blank') ? '100%' : '';
   box.style.maxWidth = box.querySelector('.blank') ? 'none' : '';
   if (first) { $('#script').scrollTop = isLive(S.cur) ? 1e9 : 0; rise([...box.children]); }
 }
-let opening = 0;
-async function open(id, jumpTo) {
-  const n = ++opening;
-  stopAudio();
+/* The user goes to a meeting. load() alone is for when the app does so by
+   itself, which must not take anyone out of the settings. */
+function open(id, jumpTo) {
   shut();
   show('meeting');
+  return load(id, jumpTo);
+}
+/* Lines that arrive while a meeting is being fetched are neither in the answer
+   nor on the page: every fetch collects them here and adds them afterwards. */
+const catching = new Set();
+let opening = 0;
+async function load(id, jumpTo) {
+  const n = ++opening, missed = [], before = find(id);
+  stopAudio();
+  menusOff();
   S.cur = id;
   drawPick();
+  catching.add(missed);
   const d = id && await get('/meetings/' + id);
-  if (n !== opening) return;
-  const fade = anim($('#script'), [{opacity: 1}, {opacity: 0}], {duration: S.m ? 110 : 0, fill: 'both'});
-  await fade.finished;
-  if (n !== opening) return fade.cancel();
-  S.m = d ? d.meeting : null;
-  S.versions = 0;
+  const fade = n === opening && anim($('#script'), [{opacity: 1}, {opacity: 0}], {duration: S.m ? 110 : 0, fill: 'both'});
+  if (fade) await fade.finished;
+  catching.delete(missed);
+  if (n !== opening) return void (fade && fade.cancel());
+  typing()?.blur();                                       // saved where it was typed
+  S.m = d ? latest(d.meeting, before) : null;
+  const older = again;
+  stale = again = false;
   drawHead();
   drawLines(true);
   fade.cancel();
-  drawPlayer(true);
+  drawPlayer();
   drawDoing(true);
   if (S.m) anim($('#title'), [{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}], {duration: 420});
   if (jumpTo != null) setTimeout(() => jump(jumpTo), 260);
-  if (S.m) get(`/meetings/${id}/versions`).then(v => { if (v && S.cur === id) S.versions = v.versions; });
+  missed.forEach(addLine);
+  if (older) renew();
 }
+/* An event about the meeting may have overtaken the answer to the fetch. */
+const latest = (m, before) => { const now = find(m.id); return now && now !== before ? {...now, lines: m.lines} : m; };
+/* What the server has by now, in place: the view, the playback and whatever is
+   being typed stay as they are. */
+let renewing = false, again = false;
+async function renew() {
+  const id = S.m?.id;
+  if (renewing || id !== S.cur) { again = true; return; }  // the answer under way may be older than this
+  if (!id) return;
+  if (editing()) { stale = true; return; }                // leaveLine() comes back here
+  const n = opening, missed = [], before = find(id), box = $('#script'), follow = isLive(id) && box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+  renewing = true;
+  catching.add(missed);
+  const d = await call('GET', '/meetings/' + id, null, true);
+  catching.delete(missed);
+  renewing = false;
+  if (n !== opening || !d?.meeting) return;
+  if (again) { again = false; return renew(); }
+  if (editing()) { stale = true; return; }
+  const m = latest(d.meeting, before), other = stale || m.state !== S.m.state || JSON.stringify(m.lines) !== JSON.stringify(S.m.lines);
+  stale = false;
+  S.m = m;
+  drawHead();
+  if (other) { drawLines(); if (follow) box.scrollTop = 1e9; }
+  drawPlayer();
+  drawDoing();
+  missed.forEach(addLine);
+}
+addEventListener('visibilitychange', () => { if (!document.hidden) renew(); });
 function jump(i) {
   const e = $(`[data-l="${i}"]`), box = $('#script');
   if (!e) return;
@@ -187,13 +240,15 @@ function jump(i) {
 }
 /* A line that has just been transcribed. */
 function addLine(l) {
-  if (!S.m || l.meeting !== S.cur) return;
-  const box = $('#script'), follow = box.scrollHeight - box.scrollTop - box.clientHeight < 90, lines = $('#lines');
+  catching.forEach(missed => missed.push(l));
+  if (!S.m || l.meeting !== S.m.id) return;               // S.cur may be ahead of what is on screen
   if (l.index < S.m.lines.length) return;                 // already in what we loaded
+  if (l.index > S.m.lines.length) return void renew();    // some never arrived; an index off by one edits the wrong line
+  const box = $('#script'), follow = box.scrollHeight - box.scrollTop - box.clientHeight < 90, lines = $('#lines');
   const {meeting, index, live, in_person, ...line} = l;
   S.m.lines.push(line);
   if (S.m.in_person !== in_person) { S.m.in_person = in_person; box.classList.toggle('nolabel', in_person !== false); }
-  if (S.m.lines.length === 1) drawLines();
+  if (S.m.lines.length === 1) { drawLines(); drawHead(); }       // now there is something to export
   else {
     const waiting = lines.querySelector('.wait');
     if (waiting) waiting.insertAdjacentHTML('beforebegin', lineHTML(line, index)); else lines.insertAdjacentHTML('beforeend', lineHTML(line, index));
@@ -252,15 +307,23 @@ async function drawDoing(at_once) {
 /* ── playing ── */
 const audio = $('#audio');
 let wantsAt = null;
-function drawPlayer(fresh) {
+function drawPlayer() {
   const m = S.m, live = !!m && isLive(m.id), on = !!m && !live && m.has_audio && m.state !== 'finishing';
   const box = $('#play');
   box.classList.toggle('off', !live && !on);
   box.classList.toggle('rec-on', live);
   box.classList.toggle('is-paused', live && S.rec.paused);
   $('#lives').textContent = live ? tx(S.rec.paused ? 'paused' : 'recording') : '';
-  if (on && (fresh || !audio.src.includes(m.id))) { audio.src = `/meetings/${m.id}/audio`; position(0); }
-  if (!on) { audio.removeAttribute('src'); }
+  // The file is another one after the conversion: ask for that, and go on where this one was.
+  const src = on && `/meetings/${m.id}/audio` + (m.audio?.file ? '?file=' + m.audio.file : ''), was = audio.getAttribute('src');
+  if (on && (src !== was || audio.error)) {
+    const same = !!was?.includes(m.id), at = same ? wantsAt ?? audio.currentTime : 0, going = same && !audio.paused;
+    audio.src = src;
+    wantsAt = at || null;
+    position(at);
+    if (going) audio.play().catch(() => {});
+  }
+  if (!on) { audio.removeAttribute('src'); wantsAt = null; }
   box.classList.toggle('on', live ? !S.rec.paused : !audio.paused);
 }
 const total = () => Number.isFinite(audio.duration) && audio.duration || S.m?.duration || 0;
@@ -286,7 +349,7 @@ function markNow(t = audio.currentTime) {
 function stopAudio() { audio.pause(); markNow(0); }
 function togglePlay() { if (!audio.src) return; audio.paused ? audio.play().catch(() => toast(tx('tFail'))) : audio.pause(); }
 audio.addEventListener('loadedmetadata', () => { if (wantsAt != null) { audio.currentTime = wantsAt; wantsAt = null; } position(audio.currentTime); });
-audio.addEventListener('timeupdate', () => { position(audio.currentTime); markNow(); });
+audio.addEventListener('timeupdate', () => { if (wantsAt != null) return; position(audio.currentTime); markNow(); });
 for (const e of ['play', 'pause', 'ended']) audio.addEventListener(e, () => {
   $('#play').classList.toggle('on', !audio.paused || !!S.m && isLive(S.m.id) && !S.rec.paused);
   $('#pbtn').setAttribute('aria-label', tx(audio.paused ? 'play' : 'pause'));
@@ -316,7 +379,7 @@ async function record() {
   if (S.backend === 'cloud' && !S.hasKey) return needKey();
   S.starting = true;
   drawRecord();
-  const slow = setTimeout(() => toast(tx('starting')), 900);
+  const slow = setTimeout(() => toast(tx('starting')), 900), at = S.view;
   await post('/clear', {}, true);         // the server's own page buffer; meetings are kept
   const d = await post('/start', {language: S.lang, backend: S.backend});
   clearTimeout(slow);
@@ -325,7 +388,7 @@ async function record() {
   if (!d) return;
   hideToast();
   if (d.fallback_model) toast(tx('mFallback'));
-  open(d.meeting);
+  (S.view === at ? open : load)(d.meeting);     // the user may have gone to the settings meanwhile
 }
 /* From the event stream, so both windows agree. */
 function recState(d, id) {
@@ -334,7 +397,7 @@ function recState(d, id) {
     S.rec = null;
     drawRecord();
     drawQuick();
-    if (was) { const m = find(was); if (m) putSummary({...m, state: 'finishing'}); if (S.cur !== was) open(was); else if (S.m) { S.m.state = 'finishing'; drawHead(); drawLines(); drawPlayer(); drawDoing(); } }
+    if (was) { const m = find(was); if (m) putSummary({...m, state: 'finishing'}); if (S.cur !== was) { if (!typing() || !document.hasFocus()) load(was); } else if (S.m?.id === was) { S.m.state = 'finishing'; drawHead(); drawLines(); drawPlayer(); drawDoing(); } }
     delete S.bars.sys; delete S.bars.queue; drawBars();
     return;
   }
@@ -414,7 +477,10 @@ function translate(on) {
 }
 const needKey = () => ask(tx('keyH'), tx('keyP'), tx('keyGo'), () => { show('settings'); setTimeout(() => { $('#key')?.scrollIntoView({block: 'center', behavior: 'smooth'}); $('#key')?.focus({preventScroll: true}); }, 380); });
 async function saveVocab(text) { const was = S.vocab; S.vocab = text; drawQuick(); if (!await post('/vocab', {text})) { S.vocab = was; drawQuick(); return false; } return true; }
-const addWord = w => words().includes(w) ? true : saveVocab(S.vocab.replace(/\n*$/, '') + (S.vocab.trim() ? '\n' : '') + w + '\n');
+const addWords = all => {
+  const add = [...new Set(all.map(w => w.trim().replace(/\s*(=>|→)\s*/, '=>')))].filter(w => w && !w.startsWith('#') && !words().includes(w));
+  return add.length ? saveVocab(S.vocab.replace(/\n*$/, '') + (S.vocab.trim() ? '\n' : '') + add.join('\n') + '\n') : true;
+};
 const dropWord = w => saveVocab(S.vocab.split('\n').filter(l => l.trim() !== w).join('\n'));
 /* A better model for the language, fetched quietly; the built-in one works meanwhile. */
 function wantModel() {
@@ -447,6 +513,7 @@ const modelsHTML = () => Object.entries(tx('models')).map(([k, [name, about]]) =
   return `<div class="row"><div>${name}<small>${failed ? tx('mFail') : about}</small></div>${right}</div>`;
 }).join('');
 function drawSettings() {
+  const typed = $('#prefs #key')?.value;                  // a key half typed is not to be lost
   const pick = (k, hint, all) => `<div class="row"><div>${tx(k)}<small>${tx(hint)}</small></div><select data-s="${k}" aria-label="${tx(k)}">${Object.entries(tx(all)).map(([v, n]) => `<option value="${v}" ${(S[SELECTS[k][0]] || 'off') === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
   $('#prefs').innerHTML = `<div class="top"><div><div class="title">${tx('set')}</div><p class="lead">${tx('sLead')}</p></div><button class="btn" data-a="meeting">${tx('done')}</button></div><div class="pbody"><div>
 <h3>${tx('sLook')}</h3><div class="row"><div>${tx('sPal')}<div class="pal" role="group" aria-label="${tx('sPal')}">${Object.entries(Aurora.PALETTES).map(([k, c]) => `<button data-pal="${k}" aria-pressed="${k === S.palette}"><i style="background:conic-gradient(from 210deg,${[...c, c[0]].join(',')})"></i>${PALETTE_NAMES[LANG][k]}</button>`).join('')}</div></div></div>
@@ -457,17 +524,20 @@ function drawSettings() {
 <h3>${tx('sModels')}</h3><div id="models">${modelsHTML()}</div>
 <h3>${tx('exp')}</h3>${pick('sFmt', 'sFmtH', 'fmt')}
 <h3>${tx('sHelp')}</h3><div class="links"><button class="btn" data-a="guide">${tx('hGuide')}</button><button class="btn" data-a="logs">${tx('hLogs')}</button><button class="btn" data-a="notices">${tx('hNotices')}</button></div><p class="say">Meeting Transcriber ${esc(S.version)}</p></div></div>`;
+  if (typed) $('#prefs #key').value = typed;
   drawSeg();
 }
 const keyHTML = () => `<form class="key" id="kf"><input type="password" id="key" placeholder="${tx(S.hasKey ? 'keyHas' : 'keyPh')}" aria-label="${tx('sKey')}" autocomplete="off" spellcheck="false"><button class="btn">${tx('keyB')}</button></form><p class="say" id="keysay"></p>`;
+/* The guide, opened from the settings, has a field of its own in front of theirs. */
+const inFront = id => $('#veil:not(.off) ' + id) || $(id);
 async function saveKey() {
-  const i = $('#key'), say = $('#keysay'), tell = (t, c = '') => { say.textContent = t; say.className = 'say ' + c; };
+  const i = inFront('#key'), say = inFront('#keysay'), tell = (t, c = '') => { say.textContent = t; say.className = 'say ' + c; };
   tell(tx('keyTest'));
   const d = await post('/key', {key: i.value.trim()}, true);
   if (!d || !d.ok) return tell(said(d?.error || tx('tFail')), 'bad');
   S.hasKey = true;
   i.value = '';
-  i.placeholder = tx('keyHas');
+  $$('#key').forEach(e => { e.placeholder = tx('keyHas'); });
   tell(tx('keyOk'), 'good');
 }
 const drawSeg = () => { const b = $('#lang [aria-pressed=true]'); if (b) $('#lang i').style.cssText = `width:${b.offsetWidth}px;transform:translateX(${b.offsetLeft}px)`; };
@@ -535,23 +605,47 @@ function toast(text, button, then) {
 }
 /* Naming by the calendar is offered once there is a recording it could name.
    Closing the offer turns it off; the settings have it too. */
-const calOffer = () => !S.calendar && !S.rec && S.list.some(m => m.kind === 'recording' && !working(m) && DEFAULT_TITLE.test(m.title));
+const calOffer = () => !S.calendar && !S.rec && S.list.some(m => m.kind === 'recording' && !m.damaged && !working(m) && DEFAULT_TITLE.test(m.title));
 async function useCalendar(v) {
   const d = await post('/calendar', {calendar: v}, true);
   if (v === 'on' && d?.state !== 'granted') toast(tx(d?.state === 'denied' ? 'calNo' : 'tFail'), d?.state === 'denied' && tx('pSet'), DO.calSettings);
   return d?.calendar === v;
 }
-/* Notices that stay until they no longer apply. */
+/* Notices that stay until they no longer apply. The server's come by key (_notice in app.py). */
+const NOTES = {mic_lost: () => [tx('bMic')], sys_silent: () => [tx('bQuiet'), 'sysSettings', tx('bSysB')], not_saved: () => [tx('bSave')], audio_lost: () => [tx('bAudio')]};
 function drawBars() {
-  const b = S.bars, bar = (cls, text, a, label) => `<div class="barn ${cls}"><span>${esc(text)}</span>${a ? `<button class="btn" data-a="${a}">${esc(label)}</button>` : ''}<button class="btn icon" data-hide="${cls || 'update'}" aria-label="${tx('close')}">${I('x')}</button></div>`;
-  $('#bars').innerHTML = (b.sys === 'unstable' ? bar('bad', tx('bSysU')) : b.sys ? bar('bad', tx('bSys'), 'sysSettings', tx('bSysB')) : '') + (b.queue > 2 ? `<div class="barn"><span>${esc(tx('bQueue', b.queue))}</span></div>` : '') + (b.update ? bar('', tx('bUpdate', b.update.version), 'update', tx('bUpdateB')) : '') + (calOffer() ? bar('cal', tx('bCal'), 'calNames', tx('pGo')) : '');
+  const b = S.bars, all = new Map();      // name → what is in it
+  const bar = (name, cls, text, a, label, x = true) => all.set(name, [cls, `<span>${esc(text)}</span>${a ? `<button class="btn" data-a="${a}">${esc(label)}</button>` : ''}${x ? `<button class="btn icon" data-hide="${name}" aria-label="${tx('close')}">${I('x')}</button>` : ''}`]);
+  S.kept.forEach(k => bar('kept' + k.n, 'bad', tx('bKept', k.text), 'copyKept', tx('copy')));
+  S.notes.forEach(k => NOTES[k] && bar(k, 'bad', ...NOTES[k]()));
+  if (b.sys) bar('sys', 'bad', ...b.sys === 'unstable' ? [tx('bSysU')] : [tx('bSys'), 'sysSettings', tx('bSysB')]);
+  if (b.queue > 2) bar('queue', '', tx('bQueue', b.queue), '', '', false);
+  if (b.update) bar('update', '', tx('bUpdate', b.update.version), 'update', tx('bUpdateB'));
+  if (calOffer()) bar('cal', '', tx('bCal'), 'calNames', tx('pGo'));
+  const box = $('#bars'), had = new Map([...box.children].filter(e => !e.gone).map(e => [e.dataset.b, e]));
+  const flat = {height: 0, paddingBlock: 0, marginTop: '-8px', opacity: 0}, full = e => ({height: e.offsetHeight + 'px', opacity: 1});
+  for (const [name, e] of had) if (!all.has(name)) { e.gone = true; e.inert = true; anim(e, [full(e), flat], {duration: 260, fill: 'both'}).finished.then(() => e.remove()); }
+  const names = [...all.keys()];
+  for (const [name, [cls, html]] of all) {
+    let e = had.get(name);
+    if (!e) { e = document.createElement('div'); e.dataset.b = name; }
+    if (e.html === html) continue;
+    e.className = 'barn ' + cls;
+    e.innerHTML = e.html = html;
+    if (!had.has(name)) { box.insertBefore(e, had.get(names.slice(names.indexOf(name) + 1).find(k => had.has(k))) || null); anim(e, [flat, full(e)], {duration: 320}); }
+  }
 }
-function menu() {
-  const e = $('#menu');
+async function menu() {
+  const e = $('#menu'), id = S.m.id;
   if (!e.classList.contains('off')) return shut();
   shut();
+  const v = (await call('GET', `/meetings/${id}/versions`, null, true))?.versions || [];
+  if (S.m?.id !== id) return;
+  S.versions = v.filter(x => !x.current);
+  const when = x => { const at = x.replaced, twice = S.versions.filter(y => y.replaced.slice(0, 16) === at.slice(0, 16)).length > 1; return tx('restoreTo', dayOf({started: at}), at.slice(11, twice ? 19 : 16)); };
+  const how = x => tx('verS', x.lines.filter(l => l.tag !== 'dropped').length, tx('b' + x.backend), x.backend === 'local' && tx('models')[x.model]?.[0]);
   const m = S.m, busy = working(m) || isLive(m.id), item = (a, i, t, off) => `<button role="menuitem" class="btn_" data-a="${a}" ${off ? 'disabled style="opacity:.45;pointer-events:none"' : ''}>${I(i)}${tx(t)}</button>`;
-  e.innerHTML = (m.has_audio || isLive(m.id) ? item('retr', 're', 'retr', busy || S.re.active) : '') + (S.versions?.length ? item('restore', 'back', 'restore', busy) : '') + item('del', 'bin', 'del', busy);
+  e.innerHTML = (m.has_audio || isLive(m.id) ? item('retr', 're', 'retr', busy || S.re.active) : '') + S.versions.map(x => `<button role="menuitem" class="btn_" data-v="${x.id}" ${busy ? 'disabled style="opacity:.45;pointer-events:none"' : ''}>${I('back')}<div>${esc(when(x))}<small>${esc(how(x))}</small></div></button>`).join('') + item('del', 'bin', 'del', busy);
   e.classList.remove('off');
 }
 function exporting() {
@@ -638,7 +732,7 @@ async function permissions() {
 }
 async function guideNext() {
   if (guideAt === 3) {
-    if (way === 'cloud' && !S.hasKey) { if ($('#key').value.trim()) await saveKey(); else { $('#keysay').textContent = tx('keyP'); $('#keysay').className = 'say bad'; $('#key').focus(); } if (!S.hasKey) return; }
+    if (way === 'cloud' && !S.hasKey) { if (inFront('#key').value.trim()) await saveKey(); else { inFront('#keysay').textContent = tx('keyP'); inFront('#keysay').className = 'say bad'; inFront('#key').focus(); } if (!S.hasKey) return; }
     S.backend = way;
     await post('/backend', {backend: way});
     drawQuick();
@@ -690,7 +784,7 @@ const DO = {
   },
   async retr() { shut(); if (S.backend === 'cloud' && !S.hasKey) return needKey(); await post(`/meetings/${S.cur}/retranscribe`, {backend: S.backend, language: S.lang}); },
   stopRe: () => call('DELETE', `/meetings/${S.cur}/retranscribe`),
-  async restore() { shut(); const id = S.cur; if (await post(`/meetings/${id}/versions/${S.versions[0].id}/restore`)) open(id); },
+  copyKept: b => { const k = S.kept.find(k => 'kept' + k.n === b.closest('.barn').dataset.b); navigator.clipboard.writeText(k.text).then(() => toast(tx('tCopy')), () => toast(tx('tFail'))); },
   del: () => { const m = S.m; ask(tx('delH'), tx('delP', nameOf(m)), tx('delB'), async () => { if (await call('DELETE', '/meetings/' + m.id)) toast(tx('tBin')); }, true); },
   guide: () => { way = S.backend; guide(1); }, obNext: guideNext, obPrev: () => guide(guideAt - 1),
   logs: () => native()?.reveal_logs?.(), sysSettings: () => native()?.open_system_audio_settings?.(), micSettings: () => native()?.open_microphone_settings?.(),
@@ -710,7 +804,55 @@ function learnFrom(was, now) {
   while (b > 0 && word(was[was.length - b])) b--;
   const from = was.slice(a, was.length - b).trim(), to = now.slice(a, now.length - b).trim();
   if (from.length < 2 || !to || from.length > 24 || to.length > 24 || /[，。,.!?！？\n=]/.test(from + to) || from.toLowerCase() === to.toLowerCase() && from === to) return;
-  toast(tx('tLearn', from, to), tx('learn'), async () => { if (!S.vocab) S.vocab = (await get('/vocab'))?.text || ''; if (await addWord(`${from}=>${to}`)) toast(tx('tLearned')); });
+  toast(tx('tLearn', from, to), tx('learn'), async () => { if (!S.vocab) S.vocab = (await get('/vocab'))?.text || ''; if (await addWords([`${from}=>${to}`])) toast(tx('tLearned')); });
+}
+
+/* ── correcting a line or the title ── */
+/* Saved while it is typed, a moment after the last key, so that ending the app
+   loses nothing. Leaving the field is what settles it: only then is the user
+   told if it could not be saved, and the lines are only then drawn anew. */
+const typing = () => { const e = document.activeElement; return e?.dataset?.e || e?.id === 'title' ? e : null; };
+const editing = () => { const e = typing(); return e?.id === 'title' ? null : e; };     // in a line
+let stale = false;                                        // the lines were to be drawn meanwhile
+let typedT, saving = Promise.resolve();                   // one after the other: each says what the line was before it
+function saveLine(e, now) {
+  const m = S.m, i = +e.closest('.l').dataset.l, field = e.dataset.e, l = m.lines[i];
+  return saving = saving.then(async () => {
+    if (!now || now === l[field]) return true;
+    const d = await call('PATCH', `/meetings/${m.id}/lines/${i}`, {[field]: now, was: {text: l.text, tr: l.tr, start: l.start}}, true);
+    if (d?.ok) l[field] = now;
+    return !!d?.ok;
+  });
+}
+async function leaveLine(e) {
+  const typed = e.textContent.trim(), now = typed || e.first, was = e.first, field = e.dataset.e, l = S.m.lines[+e.closest('.l').dataset.l];
+  if (!typed) e.textContent = e.first;                    // a line can't be emptied
+  const ok = await saveLine(e, now);
+  if (!ok) { keepText(now); e.textContent = l[field]; }
+  if (stale || !ok) renew().then(() => { if (stale && !editing()) { stale = false; drawLines(); } });
+  if (ok && now !== was && field === 'text') learnFrom(was, now);
+}
+function saveTitle(t) {
+  const m = S.m, name = t.value.trim(), title = name === shown.name ? shown.title : name;
+  return saving = saving.then(async () => {
+    if (title === m.title) return true;
+    const d = await call('PATCH', '/meetings/' + m.id, {title}, true);
+    if (d?.ok) { m.title = d.meeting.title; if (S.m?.id === m.id) S.m.title = m.title; }
+    return !!d?.ok;
+  });
+}
+async function leaveTitle(t) {
+  const typed = t.value.trim();
+  if (typed !== shown.name && !await saveTitle(t)) keepText(typed);
+  drawHead();
+}
+let keptN = 0;
+function keepText(text) { if (!S.kept.some(k => k.text === text)) S.kept.push({n: ++keptN, text}); drawBars(); }
+function saveTyped() {
+  clearTimeout(typedT);
+  const e = typing();
+  if (!e || !S.m) return;
+  if (e.id === 'title') { if (e.value.trim()) saveTitle(e); } else saveLine(e, e.textContent.trim());
 }
 
 document.addEventListener('click', e => {
@@ -724,7 +866,8 @@ document.addEventListener('click', e => {
   if (d.q) return quick(d.q);
   if (d.o) return choose(qopen, d.o);
   if (d.rm) { anim(b, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(.8)'}], {duration: 160, fill: 'both'}).finished.then(() => b.remove()); return dropWord(d.rm); }
-  if (d.a) return DO[d.a]?.();
+  if (d.v) { shut(); const id = S.cur; return void post(`/meetings/${id}/versions/${d.v}/restore`).then(r => { if (r && S.cur === id) load(id); }); }
+  if (d.a) return DO[d.a]?.(b);
   if (d.m) { const hit = S.hits?.find(h => h.meeting.id === d.m); return d.m === S.cur && !hit ? show('meeting') : open(d.m, hit?.lines[0]); }
   if (d.x) { S.exp[d.x] = !S.exp[d.x]; b.setAttribute('aria-checked', S.exp[d.x]); if (d.x === 'details') lookUp(); return; }
   if (d.pal) { look({palette: d.pal, lang: LANG}); return post('/look', {palette: d.pal}); }
@@ -732,16 +875,21 @@ document.addEventListener('click', e => {
   if (d.get) return post('/model/download', {model: d.get});
   if (d.way) { way = d.way; return guide(3); }
   if (d.hide === 'cal') return void useCalendar('off');
-  if (d.hide) { delete S.bars[d.hide === 'bad' ? 'sys' : 'update']; return drawBars(); }
+  if (d.hide) { delete S.bars[d.hide]; S.notes = S.notes.filter(k => k !== d.hide); S.kept = S.kept.filter(k => 'kept' + k.n !== d.hide); return drawBars(); }
   if (t.closest('[data-e]')) return;
   const l = t.closest('.l[data-l]');
   if (l && audio.src && S.m.lines[+l.dataset.l].start != null) { seek(S.m.lines[+l.dataset.l].start); if (audio.paused) togglePlay(); }
 });
-document.addEventListener('input', e => { if (e.target.id === 'q') search(e.target.value.trim()); if (e.target.id === 'sk') seek(+e.target.value); });
+document.addEventListener('input', e => {
+  if (e.target.id === 'q') search(e.target.value.trim());
+  if (e.target.id === 'sk') seek(+e.target.value);
+  clearTimeout(typedT);
+  if (typing() && !e.isComposing) typedT = setTimeout(saveTyped, 250);
+});
+document.addEventListener('compositionend', () => { if (typing()) { clearTimeout(typedT); typedT = setTimeout(saveTyped, 250); } });
 document.addEventListener('change', async e => {
   const t = e.target, k = t.dataset?.s;
   if (k) { const [name, save] = SELECTS[k], was = S[name]; S[name] = t.value; if (!await save(t.value)) { S[name] = was; t.value = was || 'off'; } }
-  if (t.id === 'title' && S.m) { const id = S.cur, d = await call('PATCH', '/meetings/' + id, {title: t.value.trim()}); if (d && S.cur === id) { S.m.title = d.meeting.title; drawHead(); } }
   if (t.id === 'file' && t.files[0]) {
     if (S.backend === 'cloud' && !S.hasKey) { t.value = ''; return needKey(); }
     const f = new FormData();
@@ -749,30 +897,36 @@ document.addEventListener('change', async e => {
     f.append('language', S.lang);
     t.value = '';
     S.upload = null;
-    const d = await call('POST', '/upload', f);
-    if (d) open(d.meeting);
+    const at = S.view, d = await call('POST', '/upload', f);
+    if (d) (S.view === at ? open : load)(d.meeting);
   }
 });
 document.addEventListener('submit', async e => {
   e.preventDefault();
   if (e.target.id === 'kf') return saveKey();
-  const i = $('#vi'), w = i.value.trim().replace(/\s*(=>|→)\s*/, '=>');
+  const i = $('#vi'), w = i.value;
   i.value = '';
-  if (!w || words().includes(w) || !await addWord(w)) return;
-  $('#tags').innerHTML = tagsHTML();
-  anim($('#tags').lastChild, [{opacity: 0, transform: 'scale(.7)'}, {opacity: 1, transform: 'none'}], {duration: 380});
-  $('#tags').scrollTop = 1e9;
-  i.focus();
+  enter([w]);
 });
-document.addEventListener('focusout', async e => {
-  const field = e.target.dataset?.e;
-  if (!field || !S.m) return;
-  const m = S.m, i = +e.target.closest('.l').dataset.l, l = m.lines[i], was = l[field], now = e.target.textContent.trim();
-  if (now === was) return;
-  if (!now) { e.target.textContent = was; return; }
-  l[field] = now;
-  if (!await call('PATCH', `/meetings/${m.id}/lines/${i}`, {[field]: now})) { l[field] = was; e.target.textContent = was; return; }
-  if (field === 'text') learnFrom(was, now);
+async function enter(list) {
+  const before = words().length;
+  if (!await addWords(list) || words().length === before || !$('#tags')) return;
+  $('#tags').innerHTML = tagsHTML();
+  [...$('#tags').children].slice(before).forEach(e => anim(e, [{opacity: 0, transform: 'scale(.7)'}, {opacity: 1, transform: 'none'}], {duration: 380}));
+  $('#tags').scrollTop = 1e9;
+  $('#vi').focus();
+}
+/* A list copied from elsewhere: one word per line. The field itself would run them together. */
+document.addEventListener('paste', e => {
+  const list = e.target.id === 'vi' ? (e.clipboardData?.getData('text/plain') || '').split(/[\r\n]+/).filter(w => w.trim()) : [];
+  if (list.length > 1) { e.preventDefault(); enter(list); }
+});
+document.addEventListener('focusin', e => { if (e.target.dataset?.e) e.target.first = e.target.textContent; });
+document.addEventListener('focusout', e => {
+  clearTimeout(typedT);
+  if (!S.m) return;
+  if (e.target.dataset?.e) leaveLine(e.target);
+  if (e.target.id === 'title') leaveTitle(e.target);
 });
 /* There is no title bar: empty places move the window instead. A press only
    becomes a drag once it moves, so clicks and double-clicks still arrive. */
@@ -789,9 +943,13 @@ document.addEventListener('mousemove', e => {
 document.addEventListener('mouseup', () => { press = null; });
 document.addEventListener('dblclick', e => { if (e.clientY < TOP && empty(e)) native()?.title_double_click?.(); });
 document.addEventListener('keydown', e => {
+  // Keys that choose among characters belong to the input method. WebKit sends
+  // the Enter that ends a composition when it is already over, but as 229.
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Meta') saveTyped();                      // ⌘Q may be next
   const t = e.target, dialogOpen = !$('#veil').classList.contains('off');
   if (e.key === 'Escape') { if (dialogOpen) { if (!mustAnswer()) undialog(); } else if (t.id === 'q' && S.q) { t.value = ''; search(''); } else { shut(); t.blur?.(); } return; }
-  if (e.key === 'Enter' && (t.dataset?.e || t.id === 'title') && !e.isComposing) { e.preventDefault(); return t.blur(); }
+  if (e.key === 'Enter' && (t.dataset?.e || t.id === 'title')) { e.preventDefault(); return t.blur(); }
   if (e.key === 'Tab' && dialogOpen) {        // focus stays in the dialog
     const all = [...$('#dlg').querySelectorAll('button,input,select,a')], i = all.indexOf(document.activeElement), next = all[(i + (e.shiftKey ? -1 : 1) + all.length) % all.length];
     e.preventDefault();
@@ -816,7 +974,7 @@ let first = true;
 const ON = {
   async init(d) {
     Object.assign(S, {hasKey: !!d.has_key, lang: d.language === 'zh-en' ? 'auto' : d.language, backend: d.backend, tr: d.translate, cloudModel: d.cloud_model, zhModel: d.zh_model,
-      format: d.export_format, show: d.strip.mode, keep: d.audio_retention, calendar: d.calendar, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette});
+      format: d.export_format, show: d.strip.mode, keep: d.audio_retention, calendar: d.calendar, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette, notes: d.notices || []});
     if (d.update) S.bars.update = d.update;
     if (d.recording) recState(d, d.meeting); else if (S.rec) S.rec = null;
     Aurora.palette(d.look.palette);
@@ -827,7 +985,7 @@ const ON = {
     words_();
     drawBars();
     drawList();
-    if (first || !find(S.cur)) open(S.rec?.id || S.list[0]?.id || null); else open(S.cur);
+    if (first || !find(S.cur)) load(S.rec?.id || S.list[0]?.id || null); else if (S.m?.id === S.cur) renew(); else load(S.cur);
     if (first && d.translocated) dialog(`<h2>${tx('loc')}</h2><p>${tx('locP')}</p><ol>${tx('locS').map(x => `<li>${x}</li>`).join('')}</ol>`, 'must ob', tx('loc'));
     else if (first && d.onboarding_completed === false) guide(1);
     if (d.draft) post('/draft/discard', {}, true);      // old "restore?" question: it is in the list now
@@ -839,13 +997,14 @@ const ON = {
     if (m.state === 'recording' && S.rec && !S.rec.id) S.rec.id = m.id;
     putSummary(m);
     if (!S.calendar) drawBars();
-    if (S.cur !== m.id || !S.m) return;
-    const lines = S.m.lines, person = S.m.in_person, had = S.m.has_audio, name = S.m.title;
+    if (S.cur !== m.id || S.m?.id !== m.id) return;
+    const lines = S.m.lines, person = S.m.in_person, name = S.m.title;
     S.m = {...m, lines};
-    if (document.activeElement !== $('#title')) { drawHead(); if (name !== m.title) anim($('#title'), [{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}], {duration: 420}); }
+    drawHead();
+    if (document.activeElement !== $('#title') && name !== m.title) anim($('#title'), [{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}], {duration: 420});
     if (person !== m.in_person) $('#script').classList.toggle('nolabel', m.in_person !== false);
     if (was !== m.state && !working(m) && !isLive(m.id)) { $$('.l.wait').forEach(e => e.remove()); if (!lines.length) drawLines(); }
-    drawPlayer(had !== m.has_audio || was !== m.state && !working(m));
+    drawPlayer();
     drawDoing();
   },
   meeting_deleted({id}) {
@@ -854,7 +1013,7 @@ const ON = {
     const e = $(`.m[data-m="${id}"]`), go = () => {
       S.list = S.list.filter(m => m.id !== id);
       if (S.hits) S.hits = S.hits.filter(h => h.meeting.id !== id);
-      if (S.cur === id) open(S.list[Math.min(i, S.list.length - 1)]?.id || null);
+      if (S.cur === id) load(S.list[Math.min(i, S.list.length - 1)]?.id || null);
       drawList();
     };
     e ? anim(e, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'translateX(-26px)'}], {duration: 220, fill: 'both'}).finished.then(go) : go();
@@ -864,11 +1023,12 @@ const ON = {
   mic_test_level: v => { const e = $('#meter i'); if (e) e.style.transform = `scaleX(${v})`; },
   look,
   strip: d => { S.show = d.mode; const e = $('[data-s=sShow]'); if (e) e.value = d.mode; },
-  calendar: v => { S.calendar = v; const e = $('[data-s=sCal]'); if (e) e.value = v || 'off'; const b = $('.barn.cal'); if (b && v) anim(b, [{height: b.offsetHeight + 'px', opacity: 1, overflow: 'hidden'}, {height: 0, paddingBlock: 0, opacity: 0, overflow: 'hidden'}], {duration: 260, fill: 'both'}).finished.then(drawBars); else drawBars(); },
+  calendar: v => { S.calendar = v; const e = $('[data-s=sCal]'); if (e) e.value = v || 'off'; drawBars(); },
   translate: on => { S.tr = on; drawQuick(); },
   translate_usage: u => { S.usage = u; drawQuick(); },
   has_key: on => { S.hasKey = !!on; },
   sys_audio: d => { if (d.ok) delete S.bars.sys; else if (S.rec || S.starting) S.bars.sys = d.why || true; drawBars(); },
+  notice: ({key, on}) => { S.notes = S.notes.filter(k => k !== key || on); if (on && !S.notes.includes(key)) S.notes.push(key); drawBars(); },
   queue: n => { if ((S.bars.queue > 2 ? S.bars.queue : 0) === (n > 2 ? n : 0)) return; S.bars.queue = n; drawBars(); },
   update: u => { S.bars.update = u; drawBars(); },
   upload_progress: p => { S.upload = p; if (S.m?.id === p.meeting) drawDoing(); },
@@ -877,7 +1037,7 @@ const ON = {
     S.re = r;
     if (mine) drawDoing();
     if (!ended) return;
-    if (r.state === 'done') { toast(tx('reDone')); if (mine) open(S.cur); } else toast(tx('reFail'));
+    if (r.state === 'done') { toast(tx('reDone')); if (mine) renew(); } else toast(tx('reFail'));
   },
   models: m => { S.models = m; if ($('#models')) $('#models').innerHTML = modelsHTML(); },
   download(d) {
