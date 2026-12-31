@@ -59,7 +59,7 @@ DATA_FILES = [
     ("", ["THIRD_PARTY_NOTICES.md"]),
 ]
 
-CALENDAR_USAGE = "匯出逐字稿時，用來附上這場會議在行事曆上的名稱、時間和受邀的人。只讀取，不會更改你的行事曆。"
+CALENDAR_USAGE = "用來替錄音帶入行事曆上的會議名稱、時間和受邀的人，匯出時也能附上。只讀取，不會更改你的行事曆。"
 
 OPTIONS = {
     "argv_emulation": False,

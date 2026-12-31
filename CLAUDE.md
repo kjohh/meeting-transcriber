@@ -19,7 +19,7 @@
 app.py                                     ← Flask + pywebview entry，錄音、轉錄、HTTP API
 meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
-calendar_events.py                         ← 匯出時讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
+calendar_events.py                         ← 讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
 strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
@@ -39,7 +39,7 @@ tests/test_pure.py                         ← 純函式 unittest：python3.13 -
 tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
 tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
                                            ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
-tests/test_calendar.py                     ← 匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
+tests/test_calendar.py                     ← 用行事曆命名會議、匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
 tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、重連、一直斷時的警告（用假的 helper）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
@@ -250,12 +250,15 @@ chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz �
 
 行事曆（`calendar_events.py`）：
 
-- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。勾了「會議資訊」才 import 和載入，啟動和錄音都不會碰到。
-- 每次匯出都重查，不存進會議：依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
+- **自動命名**（設定 `calendar`：`on`／`off`／空的是還沒決定）：開啟後，每場錄音在開始時查一次（會議中就看得到名稱，當成至少錄 15 分鐘來挑，免得提早開始時選到上一場），結束後用實際長度再查一次。開啟時和 App 啟動時，把還沒查過的錄音補上。關著的時候完全不載入 EventKit（載入約多 21 MB）。
+- 結果存在會議的 `event`（`None` 沒查過、`{}` 沒有對到）和 `event_title`。名稱只在它是預設名稱或 `event_title` 時才換，所以使用者改過的不會動；清空名稱會回到行事曆的名稱。`event` 有受邀的人，不放進清單的 API。
+- 還沒決定時，有錄音可以命名就在畫面上問一次；關掉那一列等於 `off`。在匯出選單允許也會開啟，但不會蓋過 `off`。
+- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。自動命名開著，或匯出勾了「會議資訊」，才 import 和載入。
+- 匯出時會議有存 `event` 就用它，沒有才查。依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
 - 挑選：重疊最多的；差距在兩成以內算一樣好，依序看使用者有沒有受邀、人數、時間吻合。整天的、取消的、使用者拒絕的都不算。
 - 只帶名稱、時間、人名。名稱裡的連結和 email 會拿掉，只有 email 的人取 @ 前面那段，會議室不列。
 - 任何問題（沒權限、沒有事件、失敗、超過 3 秒）都只是不附行事曆，匯出照常。選單會說明這次有沒有附。
-- 只有按選單裡的「開啟」才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
+- 只有按「開啟」（提示列、設定頁或匯出選單）才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
 
 ### 金鑰驗證
 

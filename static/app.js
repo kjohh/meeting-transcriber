@@ -346,6 +346,7 @@ function recState(d, id) {
   if (d.paused && r.since) { r.banked += Date.now() - r.since; r.since = 0; }
   drawRecord();
   drawQuick();
+  drawBars();
   drawList();
   if (S.m && isLive(S.m.id)) { drawPlayer(); drawHead(); }
 }
@@ -437,6 +438,7 @@ const SELECTS = {
   sKeep: ['keep', v => post('/audio_retention', {audio_retention: v})],
   sZh: ['zhModel', async v => { const d = await post('/zh_model', {model: v}); if (d?.models) S.models = d.models; wantModel(); return d; }],
   sCl: ['cloudModel', v => post('/cloud_model', {model: v})],
+  sCal: ['calendar', v => useCalendar(v)],
   sFmt: ['format', v => post('/export_format', {format: v})],
 };
 const modelsHTML = () => Object.entries(tx('models')).map(([k, [name, about]]) => {
@@ -445,11 +447,11 @@ const modelsHTML = () => Object.entries(tx('models')).map(([k, [name, about]]) =
   return `<div class="row"><div>${name}<small>${failed ? tx('mFail') : about}</small></div>${right}</div>`;
 }).join('');
 function drawSettings() {
-  const pick = (k, hint, all) => `<div class="row"><div>${tx(k)}<small>${tx(hint)}</small></div><select data-s="${k}" aria-label="${tx(k)}">${Object.entries(tx(all)).map(([v, n]) => `<option value="${v}" ${S[SELECTS[k][0]] === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
+  const pick = (k, hint, all) => `<div class="row"><div>${tx(k)}<small>${tx(hint)}</small></div><select data-s="${k}" aria-label="${tx(k)}">${Object.entries(tx(all)).map(([v, n]) => `<option value="${v}" ${(S[SELECTS[k][0]] || 'off') === v ? 'selected' : ''}>${n}</option>`).join('')}</select></div>`;
   $('#prefs').innerHTML = `<div class="top"><div><div class="title">${tx('set')}</div><p class="lead">${tx('sLead')}</p></div><button class="btn" data-a="meeting">${tx('done')}</button></div><div class="pbody"><div>
 <h3>${tx('sLook')}</h3><div class="row"><div>${tx('sPal')}<div class="pal" role="group" aria-label="${tx('sPal')}">${Object.entries(Aurora.PALETTES).map(([k, c]) => `<button data-pal="${k}" aria-pressed="${k === S.palette}"><i style="background:conic-gradient(from 210deg,${[...c, c[0]].join(',')})"></i>${PALETTE_NAMES[LANG][k]}</button>`).join('')}</div></div></div>
 <div class="row"><div>${tx('sUi')}</div><div class="seg" id="lang"><i></i><button data-lang="zh" aria-pressed="${LANG === 'zh'}">中文</button><button data-lang="en" aria-pressed="${LANG === 'en'}">English</button></div></div>
-<h3>${tx('sRec')}</h3>${pick('sShow', 'sShowH', 'show')}${pick('sKeep', 'sKeepH', 'keep')}
+<h3>${tx('sRec')}</h3>${pick('sShow', 'sShowH', 'show')}${pick('sKeep', 'sKeepH', 'keep')}${pick('sCal', 'sCalH', 'cal')}
 <h3>${tx('sTrans')}</h3>${pick('sZh', 'sZhH', 'zhm')}${pick('sCl', 'sClH', 'clm')}
 <div class="row"><div>${tx('sKey')}<small>${tx('sKeyH')}　<a href="https://console.groq.com/keys" target="_blank">${tx('keyGet')}</a></small>${keyHTML()}</div></div>
 <h3>${tx('sModels')}</h3><div id="models">${modelsHTML()}</div>
@@ -531,10 +533,18 @@ function toast(text, button, then) {
   if (e.classList.contains('off')) go(); else { e.classList.add('off'); setTimeout(go, 190); }
   toastT = setTimeout(() => e.classList.add('off'), button ? 8000 : 4200);
 }
+/* Naming by the calendar is offered once there is a recording it could name.
+   Closing the offer turns it off; the settings have it too. */
+const calOffer = () => !S.calendar && !S.rec && S.list.some(m => m.kind === 'recording' && !working(m) && DEFAULT_TITLE.test(m.title));
+async function useCalendar(v) {
+  const d = await post('/calendar', {calendar: v}, true);
+  if (v === 'on' && d?.state !== 'granted') toast(tx(d?.state === 'denied' ? 'calNo' : 'tFail'), d?.state === 'denied' && tx('pSet'), DO.calSettings);
+  return d?.calendar === v;
+}
 /* Notices that stay until they no longer apply. */
 function drawBars() {
   const b = S.bars, bar = (cls, text, a, label) => `<div class="barn ${cls}"><span>${esc(text)}</span>${a ? `<button class="btn" data-a="${a}">${esc(label)}</button>` : ''}<button class="btn icon" data-hide="${cls || 'update'}" aria-label="${tx('close')}">${I('x')}</button></div>`;
-  $('#bars').innerHTML = (b.sys === 'unstable' ? bar('bad', tx('bSysU')) : b.sys ? bar('bad', tx('bSys'), 'sysSettings', tx('bSysB')) : '') + (b.queue > 2 ? `<div class="barn"><span>${esc(tx('bQueue', b.queue))}</span></div>` : '') + (b.update ? bar('', tx('bUpdate', b.update.version), 'update', tx('bUpdateB')) : '');
+  $('#bars').innerHTML = (b.sys === 'unstable' ? bar('bad', tx('bSysU')) : b.sys ? bar('bad', tx('bSys'), 'sysSettings', tx('bSysB')) : '') + (b.queue > 2 ? `<div class="barn"><span>${esc(tx('bQueue', b.queue))}</span></div>` : '') + (b.update ? bar('', tx('bUpdate', b.update.version), 'update', tx('bUpdateB')) : '') + (calOffer() ? bar('cal', tx('bCal'), 'calNames', tx('pGo')) : '');
 }
 function menu() {
   const e = $('#menu');
@@ -661,6 +671,7 @@ function markdown(md) {
 const DO = {
   settings: () => show('settings'), meeting: () => show('meeting'), menu, export: exporting, play: togglePlay,
   yes: () => { const f = yes; undialog(); f?.(); }, no: undialog, toast: () => { const f = onToast; hideToast(); f?.(); },
+  calNames: async () => { if (await useCalendar('on')) toast(tx('calOn')); },
   calAsk: calAllow, calSettings: () => native()?.open_calendar_settings?.(),
   async copy() {
     const id = S.cur;
@@ -720,6 +731,7 @@ document.addEventListener('click', e => {
   if (d.lang) { $$('#lang button').forEach(x => x.setAttribute('aria-pressed', x === b)); drawSeg(); return void setTimeout(() => post('/look', {lang: d.lang}), still.matches ? 0 : 260); }
   if (d.get) return post('/model/download', {model: d.get});
   if (d.way) { way = d.way; return guide(3); }
+  if (d.hide === 'cal') return void useCalendar('off');
   if (d.hide) { delete S.bars[d.hide === 'bad' ? 'sys' : 'update']; return drawBars(); }
   if (t.closest('[data-e]')) return;
   const l = t.closest('.l[data-l]');
@@ -728,7 +740,7 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => { if (e.target.id === 'q') search(e.target.value.trim()); if (e.target.id === 'sk') seek(+e.target.value); });
 document.addEventListener('change', async e => {
   const t = e.target, k = t.dataset?.s;
-  if (k) { const [name, save] = SELECTS[k], was = S[name]; S[name] = t.value; if (!await save(t.value)) { S[name] = was; t.value = was; } }
+  if (k) { const [name, save] = SELECTS[k], was = S[name]; S[name] = t.value; if (!await save(t.value)) { S[name] = was; t.value = was || 'off'; } }
   if (t.id === 'title' && S.m) { const id = S.cur, d = await call('PATCH', '/meetings/' + id, {title: t.value.trim()}); if (d && S.cur === id) { S.m.title = d.meeting.title; drawHead(); } }
   if (t.id === 'file' && t.files[0]) {
     if (S.backend === 'cloud' && !S.hasKey) { t.value = ''; return needKey(); }
@@ -804,7 +816,7 @@ let first = true;
 const ON = {
   async init(d) {
     Object.assign(S, {hasKey: !!d.has_key, lang: d.language === 'zh-en' ? 'auto' : d.language, backend: d.backend, tr: d.translate, cloudModel: d.cloud_model, zhModel: d.zh_model,
-      format: d.export_format, show: d.strip.mode, keep: d.audio_retention, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette});
+      format: d.export_format, show: d.strip.mode, keep: d.audio_retention, calendar: d.calendar, models: d.models || {}, download: d.download, usage: d.translate_usage, version: d.version || '', re: d.retranscribe, palette: d.look.palette});
     if (d.update) S.bars.update = d.update;
     if (d.recording) recState(d, d.meeting); else if (S.rec) S.rec = null;
     Aurora.palette(d.look.palette);
@@ -826,10 +838,11 @@ const ON = {
     const was = find(m.id)?.state;
     if (m.state === 'recording' && S.rec && !S.rec.id) S.rec.id = m.id;
     putSummary(m);
+    if (!S.calendar) drawBars();
     if (S.cur !== m.id || !S.m) return;
-    const lines = S.m.lines, person = S.m.in_person, had = S.m.has_audio;
+    const lines = S.m.lines, person = S.m.in_person, had = S.m.has_audio, name = S.m.title;
     S.m = {...m, lines};
-    if (document.activeElement !== $('#title')) drawHead();
+    if (document.activeElement !== $('#title')) { drawHead(); if (name !== m.title) anim($('#title'), [{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}], {duration: 420}); }
     if (person !== m.in_person) $('#script').classList.toggle('nolabel', m.in_person !== false);
     if (was !== m.state && !working(m) && !isLive(m.id)) { $$('.l.wait').forEach(e => e.remove()); if (!lines.length) drawLines(); }
     drawPlayer(had !== m.has_audio || was !== m.state && !working(m));
@@ -851,6 +864,7 @@ const ON = {
   mic_test_level: v => { const e = $('#meter i'); if (e) e.style.transform = `scaleX(${v})`; },
   look,
   strip: d => { S.show = d.mode; const e = $('[data-s=sShow]'); if (e) e.value = d.mode; },
+  calendar: v => { S.calendar = v; const e = $('[data-s=sCal]'); if (e) e.value = v || 'off'; const b = $('.barn.cal'); if (b && v) anim(b, [{height: b.offsetHeight + 'px', opacity: 1, overflow: 'hidden'}, {height: 0, paddingBlock: 0, opacity: 0, overflow: 'hidden'}], {duration: 260, fill: 'both'}).finished.then(drawBars); else drawBars(); },
   translate: on => { S.tr = on; drawQuick(); },
   translate_usage: u => { S.usage = u; drawQuick(); },
   has_key: on => { S.hasKey = !!on; },

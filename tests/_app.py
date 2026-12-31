@@ -106,7 +106,7 @@ class AppCase(unittest.TestCase):
 
     def _wait_idle(self):
         for t in threading.enumerate():
-            if t.name in ("convert-audio", "retranscribe", "tidy-audio", "upload"):
+            if t.name in ("convert-audio", "retranscribe", "tidy-audio", "upload", "calendar-name"):
                 t.join(60)
 
     def get(self, path, status=200):

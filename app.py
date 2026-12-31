@@ -541,23 +541,95 @@ def check_for_update():
 
 def _calendar_event(m: dict) -> tuple[str, Optional[dict]]:
     """(state, event) of the calendar entry this recording belongs to; the
-    states are in calendar_events.py. Looked up each time and never stored: it
-    goes by the time of the recording, so renaming the meeting changes nothing.
+    states are in calendar_events.py. The one kept with the meeting if there is
+    one, otherwise looked up. It goes by the time of the recording, so renaming
+    the meeting changes nothing.
     Only `clock` is a time we measured. Imported files don't have it, and the
     start of a draft from an old version is a guess."""
+    if m["event"]:
+        return "found", m["event"]
     if not m["clock"]:
         return "unknown", None
+    return _look_up_event(m)
+
+
+def _look_up_event(m: dict, seconds: float = 0.0) -> tuple[str, Optional[dict]]:
+    """*seconds*: take the recording to be at least this long."""
     import calendar_events      # here, so that nothing of it is loaded before it is needed
     at, epoch = m["clock"][-1]
-    return calendar_events.find(m["clock"][0][1], epoch + max(0.0, (m["duration"] or 0.0) - at))
+    start = m["clock"][0][1]
+    return calendar_events.find(start, max(start + seconds, epoch + max(0.0, (m["duration"] or 0.0) - at)))
 
 
-def _event_lines(event: Optional[dict], en: bool) -> list[tuple[str, str]]:
+# ── Meetings named by the calendar ──
+#
+# Once the user has turned it on, every recording is looked up when it starts
+# (so that the name is there during the meeting) and again when it is over (when
+# it is known how long it was). While it is off, nothing touches the calendar.
+
+# A recording that has just started is looked up as if it were this long. With
+# its first second alone, the meeting before would win when it starts early.
+CALENDAR_AHEAD = 15 * 60.0
+
+
+def _name_by_calendar(mid: str, ahead: float = 0.0) -> str:
+    """Keep the calendar entry of a recording with it and take its title,
+    unless the user has typed one. Returns the state of the calendar."""
+    try:
+        m = _library.snapshot(mid)
+        if m["kind"] != "recording" or not m["clock"]:
+            return "unknown"
+        state, event = _look_up_event(m, ahead)
+        if state not in ("found", "none"):
+            return state
+        with _library.edit(mid) as m:
+            if ahead and m["ended"]:
+                return state        # over already: the look at its end knows better
+            untouched = m["title"] in (meetings.default_title(m), m["event_title"])
+            m["event"] = {k: event[k] for k in ("title", "start", "end", "people")} if event else {}
+            m["event_title"] = m["event"].get("title", "")
+            if untouched:
+                m["title"] = m["event_title"] or meetings.default_title(m)
+        _broadcast_meeting(m)
+        return state
+    except meetings.MeetingNotFound:
+        return "unknown"            # deleted in the meantime
+    except Exception as e:
+        log.warning("meeting not named by the calendar: %s", type(e).__name__)
+        return "off"
+
+
+def _name_soon(mid: str, ahead: float = 0.0):
+    """In the background: the calendar may take seconds to answer."""
+    if load_calendar() == "on":
+        threading.Thread(target=_name_by_calendar, args=(mid, ahead), daemon=True, name="calendar-name").start()
+
+
+def _name_the_rest():
+    """The recordings that were never looked up, newest first."""
+    def _do():
+        for s in _library.list():
+            if load_calendar() != "on":
+                return
+            if s["kind"] != "recording" or _meeting_state(s["id"]) != "ready":
+                continue
+            try:
+                known = _library.get(s["id"])["event"] is not None
+            except Exception:
+                continue
+            if not known and _name_by_calendar(s["id"]) not in ("found", "none", "unknown"):
+                return              # not allowed, or not answering
+
+    if load_calendar() == "on":
+        threading.Thread(target=_do, daemon=True, name="calendar-name").start()
+
+
+def _event_lines(event: Optional[dict], en: bool, title: str) -> list[tuple[str, str]]:
     if event is None:
         return []
     start, end = (datetime.fromtimestamp(event[k]) for k in ("start", "end"))
     until = end.strftime("%H:%M" if end.date() == start.date() else "%Y-%m-%d %H:%M")
-    rows = [("Calendar entry" if en else "行事曆名稱", event["title"]),
+    rows = [("Calendar entry" if en else "行事曆名稱", event["title"] if event["title"] != title else ""),
             ("Scheduled" if en else "排定時間", f"{start:%Y-%m-%d %H:%M} - {until}"),
             ("Invited" if en else "受邀的人", (", " if en else "、").join(event["people"]))]
     return [r for r in rows if r[1]]
@@ -569,7 +641,7 @@ def _about(m: dict, en: bool) -> list[tuple[str, str]]:
     return [("Meeting" if en else "會議", m["title"]),
             ("Time" if en else "時間", m["started"].replace("T", " ")[:16]),
             ("Length" if en else "長度", f"{minutes} min" if en else f"{minutes} 分鐘"),
-            *_event_lines(_calendar_event(m)[1], en),
+            *_event_lines(_calendar_event(m)[1], en, m["title"]),
             *([("Vocabulary" if en else "詞彙", vocab)] if vocab else [])]
 
 
@@ -697,6 +769,7 @@ def open_library():
     except Exception:
         log.exception("could not read the meeting library")
     threading.Thread(target=_tidy_audio, daemon=True, name="tidy-audio").start()
+    _name_the_rest()
 
 
 def _tidy_audio():
@@ -909,6 +982,18 @@ def load_audio_retention() -> str:
 
 def save_audio_retention(value: str):
     _save_setting("audio_retention", value)
+
+
+def load_calendar() -> str:
+    """Whether recordings take their name from the calendar: "on", "off", or
+    "" when the user hasn't decided yet."""
+    v = _read_config().get("calendar")
+    return v if v in ("on", "off") else ""
+
+
+def save_calendar(value: str):
+    _save_setting("calendar", value)
+    _broadcast("calendar", value)
 
 
 # How the app looks. The palettes themselves live in static/aurora.js.
@@ -1784,6 +1869,7 @@ def _end_session(session: Session):
             m["audio"]["state"] = "converting"
         _library.save(m)
     _broadcast_meeting(m)
+    _name_soon(m["id"])
     _convert_audio(m)
 
 
@@ -1842,7 +1928,7 @@ def events():
     def generate():
         try:
             # send initial state on connect
-            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
+            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
             while True:
                 try:
                     event = q.get(timeout=25)
@@ -2054,6 +2140,7 @@ def route_start():
         _start_caffeinate()
 
     _broadcast_meeting(session.meeting)
+    _name_soon(session.meeting["id"], CALENDAR_AHEAD)
     # Tell the UI when the bundled small model is standing in, so it can say
     # the better model is coming (and will be used from the next meeting).
     return jsonify({"ok": True, "fallback_model": using_fallback, "meeting": session.meeting["id"]})
@@ -2566,10 +2653,10 @@ def route_meeting(mid):
 
 @app.route("/meetings/<mid>", methods=["PATCH"])
 def route_meeting_rename(mid):
-    """An empty title goes back to the default one."""
+    """An empty title goes back to the one from the calendar, or the default."""
     title = str((request.get_json(silent=True) or {}).get("title", "")).strip()
     with _library.edit(mid) as m:
-        m["title"] = title or meetings.default_title(m)
+        m["title"] = title or m["event_title"] or meetings.default_title(m)
     _broadcast_meeting(m)
     return jsonify({"ok": True, "meeting": _meeting_summary(m)})
 
@@ -2635,9 +2722,31 @@ def route_meeting_calendar(mid):
 
 @app.route("/calendar/access", methods=["POST"])
 def route_calendar_access():
-    """Have macOS ask the user. Answers when the user has."""
+    """Have macOS ask the user. Answers when the user has. Access given in the
+    export menu names the meetings too, unless that was turned off."""
     import calendar_events
-    return jsonify({"ok": True, "state": calendar_events.ask()})
+    state = calendar_events.ask()
+    if state == "granted" and not load_calendar():
+        save_calendar("on")
+        _name_the_rest()
+    return jsonify({"ok": True, "state": state})
+
+
+@app.route("/calendar", methods=["POST"])
+def route_calendar():
+    """Turn naming by the calendar "on" or "off". Turning it on has macOS ask
+    if needed, and stays as it was unless the user allows it."""
+    value = (request.get_json(silent=True) or {}).get("calendar")
+    if value not in ("on", "off"):
+        return jsonify({"ok": False, "error": "bad value"}), 400
+    state = ""
+    if value == "on":
+        import calendar_events
+        state = calendar_events.ask()
+    if value == "off" or state == "granted":
+        save_calendar(value)
+        _name_the_rest()
+    return jsonify({"ok": True, "calendar": load_calendar(), "state": state})
 
 
 def _export_name(m: dict, fmt: str) -> str:

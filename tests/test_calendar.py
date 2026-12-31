@@ -1,4 +1,5 @@
-"""The calendar entry and the instructions in an export. No test comes near the
+"""Meetings named by the calendar, and the calendar entry and the instructions in
+an export. No test comes near the
 real calendar: EventKit's store is a stand-in, and macOS is never asked."""
 import subprocess
 import sys
@@ -8,7 +9,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest import mock
 
-from _app import AppCase, A
+from _app import AppCase, Recording, silence, A
 import calendar_events as C
 
 START = datetime(2026, 3, 2, 10, 0).timestamp()
@@ -272,6 +273,127 @@ class Access(CalendarCase):
         out = subprocess.run([sys.executable, "-c", "import _env, app, sys; print('calendar_events' in sys.modules)"],
                              cwd=__file__.rpartition("/")[0], capture_output=True, text=True)
         self.assertEqual(out.stdout.strip(), "False", out.stderr)
+
+
+class Named(CalendarCase):
+    """Recordings that take their name from the calendar."""
+    DEFAULT = "會議 2026-03-02 10:00"
+
+    def recorded(self, **kw):
+        return self.meeting(**{"title": "", **kw})
+
+    def title(self, mid):
+        return self.on_disk(mid)["title"]
+
+    def patch(self, mid, title):
+        return self.http.patch(f"/meetings/{mid}", json={"title": title}).json["meeting"]["title"]
+
+    def test_nothing_happens_until_it_is_turned_on(self):
+        store, mid = self.calendar(MEETING), self.recorded()
+        A._name_soon(mid)
+        A._name_the_rest()
+        self._wait_idle()
+        self.assertEqual((self.title(mid), store.read, store.asked), (self.DEFAULT, 0, 0))
+
+    def test_turning_it_on_names_what_is_there(self):
+        store = self.calendar(MEETING, status=0)
+        plain, typed = self.recorded(), self.meeting()
+        upload = self.recorded(kind="upload", filename="talk.mp3", clock=[])
+        self.assertEqual(self.post("/calendar", calendar="on"), {"ok": True, "calendar": "on", "state": "granted"})
+        self._wait_idle()
+        self.assertEqual([self.title(m) for m in (plain, typed, upload)], ["網站改版週會", "Plan", "talk"])
+        self.assertIn(("calendar", "on"), self.events)
+        self.assertIn("網站改版週會", [m["title"] for m in self.sent("meeting")])
+        self.assertEqual(self.on_disk(typed)["event"]["people"], ["林小安", "Jonas Weber", "mia"])
+        A._name_the_rest()                      # each is looked up once
+        self._wait_idle()
+        self.assertEqual((store.read, store.asked), (2, 1))
+
+    def test_a_refusal_leaves_it_undecided(self):
+        self.calendar(MEETING, status=0, answer=False)
+        mid = self.recorded()
+        self.assertEqual(self.post("/calendar", calendar="on"), {"ok": True, "calendar": "", "state": "denied"})
+        self._wait_idle()
+        self.assertEqual(self.title(mid), self.DEFAULT)
+
+    def test_access_from_the_export_menu_turns_it_on_unless_it_was_turned_off(self):
+        self.calendar(MEETING, status=0)
+        self.post("/calendar", calendar="off")
+        self.post("/calendar/access")
+        self.assertEqual(A.load_calendar(), "off")
+        A._save_setting("calendar", "")
+        self.post("/calendar/access")
+        self.assertEqual(A.load_calendar(), "on")
+
+    def test_access_taken_away_later(self):
+        store, mid = self.calendar(MEETING), self.recorded()
+        A.save_calendar("on")
+        store.status = 2
+        self.assertEqual(A._name_by_calendar(mid), "denied")
+        m = self.on_disk(mid)
+        self.assertEqual((m["title"], m["event"]), (self.DEFAULT, None))    # tried again another time
+
+    def test_a_typed_name_stays_and_clearing_it_brings_the_calendars_back(self):
+        self.calendar(MEETING)
+        mid = self.recorded()
+        A._name_by_calendar(mid)
+        self.assertEqual(self.patch(mid, "Mine"), "Mine")
+        A._name_by_calendar(mid)
+        self.assertEqual(self.title(mid), "Mine")
+        self.assertEqual(self.patch(mid, ""), "網站改版週會")
+
+    def test_nothing_in_the_calendar(self):
+        store, mid = self.calendar(entry("later", 120, 150)), self.recorded()
+        self.assertEqual(A._name_by_calendar(mid), "none")
+        self.assertEqual((self.title(mid), self.on_disk(mid)["event"]), (self.DEFAULT, {}))
+
+    def test_starting_early_does_not_take_the_meeting_before(self):
+        self.calendar(entry("before", -30, 2, guest("a"), guest("b")), entry("this", 2, 32))
+        mid = self.recorded(clock=[[0.0, at(0)]], duration=0.0)
+        with self.library.edit(mid) as m:
+            m["ended"] = None
+        A._name_by_calendar(mid, A.CALENDAR_AHEAD)
+        self.assertEqual(self.title(mid), "this")
+
+    def test_the_end_corrects_the_start(self):
+        self.calendar(entry("first", 0, 15), entry("second", 15, 75))
+        mid = self.recorded(clock=[[0.0, at(8)]], duration=0.0)
+        with self.library.edit(mid) as m:
+            m["ended"] = None
+        A._name_by_calendar(mid, 60.0)
+        self.assertEqual(self.title(mid), "first")
+        with self.library.edit(mid) as m:
+            m.update(ended="2026-03-02T11:10:00", duration=3600.0)
+        A._name_by_calendar(mid)
+        self.assertEqual(self.title(mid), "second")
+        A._name_by_calendar(mid, 60.0)          # a slow first look comes too late
+        self.assertEqual(self.title(mid), "second")
+
+    def test_a_real_recording(self):
+        self.calendar(entry("現在的會議", 0, 60))
+        A.save_calendar("on")
+        with mock.patch.object(C, "pick", lambda events, start, end: events[0]):
+            with Recording(self, lambda *a: A.Transcript("")) as r:
+                r.feed(mic=silence(2.0))
+        self._wait_idle()
+        self.assertEqual(self.title(r.meeting["id"]), "現在的會議")
+
+    def test_the_export_uses_what_was_kept_and_names_it_once(self):
+        store, mid = self.calendar(MEETING), self.recorded()
+        A._name_by_calendar(mid)
+        store.status = 2
+        self.assertEqual(self.text(mid), "會議：網站改版週會\n時間：2026-03-02 10:00\n長度：28 分鐘\n"
+                         "排定時間：2026-03-02 10:00 - 10:30\n受邀的人：林小安、Jonas Weber、mia\n" + Details.BODY)
+        self.assertEqual(store.read, 1)
+
+    def test_the_list_does_not_carry_the_guests(self):
+        self.calendar(MEETING)
+        mid = self.recorded()
+        A._name_by_calendar(mid)
+        self.assertNotIn("Jonas", repr(self.get("/meetings")))
+
+    def test_bad_values(self):
+        self.post("/calendar", 400, calendar="maybe")
 
 
 class Instructions(CalendarCase):

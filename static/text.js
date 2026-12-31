@@ -27,7 +27,7 @@ zh: {
   re0: '正在重新轉錄', reP: (a, b) => b ? `完成 ${Math.round(a / b * 100)}%。做完才會換掉現在的內容` : '做完才會換掉現在的內容', reDone: '重轉好了，原本的版本還留著', reFail: '重轉沒有完成，內容沒有變',
 
   exH: '要一起匯出哪些？', exB: '中文翻譯', exD: '會議資訊', exDS: '名稱、時間、你的詞彙，可以加上行事曆', exI: '給 AI 的整理說明', exIS: '請它寫出摘要、決定和待辦', copy: '複製', save: '儲存檔案',
-  calWait: '正在看行事曆', calHas: (t, n) => (t ? `會附上行事曆的「${t}」` : '會附上行事曆的時間') + (n ? `，和 ${n} 個受邀的人` : ''), calNone: '行事曆上這段時間沒有會議', calAsk: '要附上行事曆的會議名稱和受邀的人嗎？', calNo: '行事曆的權限是關閉的', calOff: '這次讀不到行事曆，不會附上', calNever: '不知道這場是什麼時候開的，不會附上行事曆',
+  calWait: '正在看行事曆', calHas: (t, n) => (t ? `會附上行事曆的「${t}」` : '會附上行事曆的時間') + (n ? `，和 ${n} 個受邀的人` : ''), calNone: '行事曆上這段時間沒有會議', calAsk: '要附上行事曆的會議名稱和受邀的人嗎？', calNo: '行事曆的權限是關閉的', bCal: '要自動帶入行事曆上的會議名稱嗎？', calOn: '開好了，之後錄音會自動帶入會議名稱', calOff: '這次讀不到行事曆，不會附上', calNever: '不知道這場是什麼時候開的，不會附上行事曆',
   tCopy: '已複製', tSave: '已儲存', tLearn: (a, b) => `之後聽到「${a}」都改成「${b}」？`, learn: '記住', tLearned: '記住了，已經加進詞彙', tBin: '已移到垃圾桶', tFail: '沒有成功，請再試一次',
   delH: '刪除這場會議？', delP: n => `「${n}」的逐字稿和錄音會移到垃圾桶。`, delB: '刪除',
   trH: '開啟翻譯？', trP: '翻譯會把逐字稿的文字傳到 Groq。聲音仍然只在本機轉錄。', trB: '開啟翻譯',
@@ -37,6 +37,7 @@ zh: {
 
   sLead: '語言、轉錄、翻譯和詞彙，在「開始錄音」下面直接改。', done: '完成', sLook: '外觀', sPal: '配色', sUi: '介面語言',
   sRec: '錄音', sKeep: '保留錄音', sKeepH: '下一場開始生效，逐字稿一律會留著', keep: {keep: '一直保留', '30d': '保留 30 天', off: '不保留'},
+  sCal: '帶入行事曆的會議名稱', sCalH: '也會記下受邀的人，匯出時可以附上。自己改過的名稱不會變', cal: {on: '開', off: '關'},
   sTrans: '轉錄與翻譯', sKey: 'Groq 金鑰', sKeyH: '雲端轉錄和翻譯才需要', keyGet: '免費註冊', keyPh: '貼上金鑰', keyHas: '已存在鑰匙圈，要換再貼新的', keyB: '儲存並測試', keyTest: '測試中', keyOk: '可以用了',
   sZh: '本機的中文模型', sZhH: '常夾雜英文時選多語通用', zhm: {'breeze-q8': '中文強化', 'large-v3-turbo-q8_0': '多語通用'},
   sCl: '雲端轉錄', sClH: '只影響錄音時的即時轉錄', clm: {'whisper-large-v3-turbo': '較快', 'whisper-large-v3': '較準確'},
@@ -81,7 +82,7 @@ en: {
   re0: 'Transcribing again', reP: (a, b) => b ? `${Math.round(a / b * 100)}% done. The current text is replaced only at the end` : 'The current text is replaced only at the end', reDone: 'Done. The earlier version is kept', reFail: 'Not finished; nothing was changed',
 
   exH: 'What to include', exB: 'Chinese translation', exD: 'Meeting details', exDS: 'Name, time, your vocabulary, and your calendar if you like', exI: 'Instructions for the AI', exIS: 'Asks it for a summary, decisions and to-dos', copy: 'Copy', save: 'Save file',
-  calWait: 'Checking your calendar', calHas: (t, n) => (t ? `Adds “${t}” from your calendar` : 'Adds the time from your calendar') + (n ? `, ${n} invited` : ''), calNone: 'Nothing in your calendar at that time', calAsk: 'Add the event name and who was invited from your calendar?', calNo: 'Calendar access is off', calOff: 'Your calendar can’t be read right now, so it is left out', calNever: 'It is not known when this meeting took place, so no calendar',
+  calWait: 'Checking your calendar', calHas: (t, n) => (t ? `Adds “${t}” from your calendar` : 'Adds the time from your calendar') + (n ? `, ${n} invited` : ''), calNone: 'Nothing in your calendar at that time', calAsk: 'Add the event name and who was invited from your calendar?', calNo: 'Calendar access is off', bCal: 'Name meetings from your calendar automatically?', calOn: 'Done. Recordings will take their name from your calendar', calOff: 'Your calendar can’t be read right now, so it is left out', calNever: 'It is not known when this meeting took place, so no calendar',
   tCopy: 'Copied', tSave: 'Saved', tLearn: (a, b) => `Always change “${a}” to “${b}”?`, learn: 'Remember', tLearned: 'Remembered and added to vocabulary', tBin: 'Moved to Trash', tFail: 'That didn’t work. Please try again',
   delH: 'Delete this meeting?', delP: n => `The transcript and audio of “${n}” will move to Trash.`, delB: 'Delete',
   trH: 'Turn on translation?', trP: 'Translation sends the text of the transcript to Groq. Audio is still transcribed on device only.', trB: 'Turn on',
@@ -91,6 +92,7 @@ en: {
 
   sLead: 'Language, transcription, translation and vocabulary are right below Record.', done: 'Done', sLook: 'Appearance', sPal: 'Colours', sUi: 'Interface language',
   sRec: 'Recording', sKeep: 'Keep audio', sKeepH: 'From the next meeting. Transcripts are always kept', keep: {keep: 'Always', '30d': 'For 30 days', off: 'Never'},
+  sCal: 'Name meetings from the calendar', sCalH: 'Also notes who was invited, for exports. Names you typed stay', cal: {on: 'On', off: 'Off'},
   sTrans: 'Transcription and translation', sKey: 'Groq key', sKeyH: 'Only for cloud transcription and translation', keyGet: 'Get one free', keyPh: 'Paste your key', keyHas: 'Saved in your keychain. Paste a new one to change it', keyB: 'Save and test', keyTest: 'Testing', keyOk: 'Ready to use',
   sZh: 'On-device Chinese model', sZhH: 'Pick multilingual if you often mix in English', zhm: {'breeze-q8': 'Chinese', 'large-v3-turbo-q8_0': 'Multilingual'},
   sCl: 'Cloud transcription', sClH: 'Only affects live transcription', clm: {'whisper-large-v3-turbo': 'Faster', 'whisper-large-v3': 'More accurate'},
