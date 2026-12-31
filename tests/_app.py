@@ -104,7 +104,7 @@ class AppCase(unittest.TestCase):
         for name, value in {
             "_library": self.library, "_lines": [], "_view": [], "_pending_draft": [],
             "_session": None, "_uploading": set(), "_recording": False, "_paused": False,
-            "_sys_capture_thread": None, "_sys_audio": None,
+            "_mic_end": None, "_mic_gap": False, "_mic_thread": None, "_sys_capture_thread": None, "_sys_audio": None,
             "_mic_buf": [], "_sys_buf": [], "_prompt_chain": [], "_backend": "local", "_language": "en",
             "CONFIG_FILE": os.path.join(self.tmp, ".config.json"),
             "DRAFT_FILE": os.path.join(self.tmp, ".draft.json"),
@@ -123,8 +123,9 @@ class AppCase(unittest.TestCase):
         """A test may end in the middle of a recording."""
         if A._session is not None:
             A._session.stop.set()
-            if A._sys_capture_thread is not None:
-                A._sys_capture_thread.join(10)
+            for t in (A._mic_thread, A._sys_capture_thread):
+                if t is not None:
+                    t.join(10)
 
     def _wait_idle(self):
         for t in threading.enumerate():

@@ -154,7 +154,7 @@ class Sessions(FakeDevices):
     def stop(self):
         began = time.monotonic()
         self.post("/stop")
-        self.assertFalse(A._sys_capture_thread.is_alive())
+        self.assertFalse(A._sys_capture_thread.is_alive() or A._mic_thread.is_alive())
         return time.monotonic() - began
 
     def said(self):

@@ -19,6 +19,7 @@ import threading
 import time
 import wave
 from collections import Counter, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -80,7 +81,12 @@ SYS_STEADY, SYS_REMIND = 15.0, 60.0
 # this recording it takes much longer.
 SYS_SILENT, SYS_SILENT_LATER = 30, 180
 
-# /stop waits this long for the capture helper to end. What takes longer ends by
+# The microphone calls back every 100 ms, paused or not. When it hasn't for
+# MIC_QUIET seconds its device is gone, and the default one of now is opened;
+# again after 4, 8 and then every MIC_RETRY seconds while that doesn't help.
+MIC_TICK, MIC_QUIET, MIC_RETRY = 0.25, 2.0, 10.0
+
+# /stop waits this long for the devices to be let go. What takes longer ends by
 # itself, without touching the next recording.
 STOP_WAIT = 6.0
 
@@ -353,6 +359,8 @@ _mix_gain_mic = 1.0
 _chunk_worker_thread: Optional[threading.Thread] = None
 _transcribe_consumer_thread: Optional[threading.Thread] = None
 _mic_test_stream = None  # separate stream used by onboarding mic preview
+# Held for every call that opens, closes or lists audio devices; see _devices.
+_device_lock = threading.Lock()
 _main_window = None      # pywebview window; set in __main__
 _on_language = None      # called with the new interface language; set in __main__
 _on_recording = None     # called with True / False (and whether the window may go); set in __main__
@@ -439,7 +447,13 @@ _translate_usage: dict = {"limit": 0, "used": 0, "remaining": 0, "reset": "", "e
 _swift_proc: Optional[subprocess.Popen] = None
 _sys_capture_thread: Optional[threading.Thread] = None
 _sys_audio: Optional["SysAudio"] = None     # of the recording in progress, or the last one
-_mic_stream = None
+_mic_stream = None              # opened by /start, from then on in the hands of _mic_supervisor
+_mic_thread: Optional[threading.Thread] = None
+_mic_beat = 0                   # counts the mic's callbacks
+# Guarded by _buf_lock:
+_mic_gap = False                # the mic has been away: its next block is preceded by silence
+_mic_end: Optional[tuple[int, float]] = None    # where the mic's audio ends: (sample, monotonic time)
+_buf_cut = 0                    # samples taken off the front of the buffers so far
 _sse_clients: list[queue.Queue] = []
 _transcribing = False  # True while waiting for Groq response
 _sys_bands = (0.0, 0.0, 0.0)    # see _bands
@@ -2041,7 +2055,7 @@ def route_start():
     global _recording, _paused, _swift_proc, _mic_stream, _language, _backend
     global _chunk_worker_thread, _transcribe_consumer_thread, _local_worker
     global _sys_capture_thread, _mic_gate_deadline, _mix_gain_sys, _mix_gain_mic, _session
-    global _session_key, _sys_audio
+    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap
 
     data = request.json or {}
     language = data.get("language", "auto")
@@ -2093,6 +2107,7 @@ def route_start():
             _sys_audio = None       # whatever is left of the last one's capture is not for these buffers
             _sys_buf.clear()
             _mic_buf.clear()
+            _mic_end, _mic_gap = None, False
 
         # The last recording may still have chunks waiting. They stay in the
         # queue: each one knows its meeting.
@@ -2118,16 +2133,10 @@ def route_start():
         # /start. Roll the half-started state back so _recording doesn't stay
         # True and wedge every future /start on "Already recording".
         try:
-            _mic_stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype=np.float32,
-                callback=_mic_cb, blocksize=int(SAMPLE_RATE * 0.1),
-            )
-            _mic_stream.start()
+            with _devices():
+                _refresh_devices()
+                _mic_stream = _open_mic(_mic_cb)
         except Exception as e:
-            if _mic_stream:
-                try: _mic_stream.close()
-                except Exception: pass
-                _mic_stream = None
             _recording = False
             _broadcast("state", {"recording": False, "paused": False})
             log.exception("mic stream failed to start")
@@ -2135,6 +2144,8 @@ def route_start():
             return jsonify({"ok": False, "error": f"無法使用麥克風，請確認系統設定中已允許 Meeting Transcriber 使用麥克風。（{e}）"})
 
         session = _session = _begin_session(language, backend)
+        _mic_thread = threading.Thread(target=_mic_supervisor, args=(session.stop,), daemon=True)
+        _mic_thread.start()
 
         # System audio runs under a supervisor thread that re-spawns the Swift
         # capture if macOS stops the ScreenCaptureKit stream mid-recording
@@ -2189,9 +2200,11 @@ def route_pause():
     which watches `_paused` — no separate flush thread, which was the source
     of an earlier race against the chunker.
     """
-    global _paused
+    global _paused, _mic_end
     with _lifecycle_lock:
-        _paused = not _paused
+        with _buf_lock:
+            _paused = not _paused
+            _mic_end = None     # the time in between is not missing from the mic
         paused_now = _paused
         # NOTE: we deliberately do NOT re-arm the mic gate on resume. _sys_ready
         # stays set from the first READY, so mic records immediately on resume.
@@ -2209,11 +2222,13 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
     Called by `_chunk_worker` on pause entry and on session shutdown so
     audio that accumulated below the trigger threshold isn't lost. Voice
     activity gate in `_transcribe` filters out pure-silence flushes."""
+    global _buf_cut
     track = track or RecordingTrack()
     with _buf_lock:
         sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
         _sys_buf.clear()
         _mic_buf.clear()
+        _buf_cut += max(sum(map(len, sys_blocks)), sum(map(len, mic_blocks)))
     track.keep(sys_blocks, mic_blocks, time.time())
     sa = np.concatenate(sys_blocks) if sys_blocks else np.array([], np.float32)
     ma = np.concatenate(mic_blocks) if mic_blocks else np.array([], np.float32)
@@ -2227,7 +2242,7 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
 
 @app.route("/stop", methods=["POST"])
 def route_stop():
-    global _recording, _paused, _mic_stream
+    global _recording, _paused
     global _chunk_worker_thread
 
     with _lifecycle_lock:
@@ -2241,18 +2256,16 @@ def route_stop():
         session = _session
         # The sources first: what they still hold is the end of the last
         # sentence. Only then does the chunk worker hear that it is over. The
-        # helper is ended by the thread that started it, and one that hangs
-        # can hold this up for STOP_WAIT at most.
+        # two threads let go of their devices themselves, so that one that
+        # hangs can hold this up for STOP_WAIT at most.
         if session is not None:
             session.stop.set()
-        if _mic_stream:
-            _mic_stream.stop()
-            _mic_stream.close()
-            _mic_stream = None
-        if _sys_capture_thread is not None:
-            _sys_capture_thread.join(STOP_WAIT)
-            if _sys_capture_thread.is_alive():
-                log.warning("stop: the capture helper is slow to end, not waiting for it")
+        until = time.monotonic() + STOP_WAIT
+        for t in (_mic_thread, _sys_capture_thread):
+            if t is not None:
+                t.join(max(0.0, until - time.monotonic()))
+                if t.is_alive():
+                    log.warning("stop: an audio device is slow to let go, not waiting for it")
         _recording = False
         _paused = False
         _chunk_worker_thread = None
@@ -2637,8 +2650,8 @@ def route_debug():
         sys_samples = sum(len(x) for x in _sys_buf)
     devices = []
     try:
-        import sounddevice as _sd
-        devices = [str(d) for d in _sd.query_devices()]
+        with _devices():
+            devices = [str(d) for d in sd.query_devices()]
     except Exception as e:
         devices = [str(e)]
     return jsonify({
@@ -2933,7 +2946,8 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
-_sys_aligns = 0  # times _align_sys_buf padded; see _cut_chunks
+# Times either stream was filled up with silence; see _cut_chunks.
+_sys_aligns = _mic_aligns = 0
 
 
 def _align_sys_buf(incoming: int) -> None:
@@ -2942,10 +2956,38 @@ def _align_sys_buf(incoming: int) -> None:
     stretch isn't read as the remote side having stopped talking. Caller holds
     _buf_lock."""
     global _sys_aligns
-    gap = sum(map(len, _mic_buf)) - sum(map(len, _sys_buf)) - incoming
+    mic = sum(map(len, _mic_buf))
+    if _mic_end and time.monotonic() - _mic_end[1] > 0.5:
+        mic = max(mic, _mic_due() - _buf_cut)   # it is away too, and not filled up yet
+    gap = mic - sum(map(len, _sys_buf)) - incoming
     if gap > SAMPLE_RATE // 5:  # smaller is callback timing, not a late start
         _sys_buf.append(np.zeros(gap, np.float32))
         _sys_aligns += 1
+
+
+def _mic_due() -> int:
+    """How far the mic's audio would reach by now, had it gone on. Caller holds
+    _buf_lock."""
+    sample, at = _mic_end
+    return sample + int((time.monotonic() - at) * SAMPLE_RATE)
+
+
+def _fill_mic(incoming: int = 0) -> None:
+    """The mic was away: silence for that long, so that both streams and the
+    times of the lines stay in step. By the clock and by position, because the
+    chunk worker goes on cutting meanwhile, more than the mic has. Caller holds
+    _buf_lock."""
+    global _mic_aligns, _mic_end
+    here = _buf_cut + sum(map(len, _mic_buf))
+    # Nothing from it at all since the start or the end of a pause: up to
+    # where the other side is.
+    due = _mic_due() if _mic_end else _buf_cut + sum(map(len, _sys_buf))
+    gap = due - incoming - here
+    if gap > 0:
+        _mic_buf.append(np.zeros(gap, np.float32))
+        _mic_aligns += 1
+        here += gap
+    _mic_end = here, time.monotonic()
 
 
 def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
@@ -3274,6 +3316,171 @@ def _sys_capture_supervisor(watch: SysAudio):
     watch.over()
 
 
+# ── The microphone's device ──
+
+@contextmanager
+def _devices():
+    """Hold this while opening, closing or listing audio devices. A call into
+    Core Audio can hang on a device that has just gone; others then get an
+    error instead of hanging with it."""
+    if not _device_lock.acquire(timeout=STOP_WAIT):
+        raise RuntimeError("the audio devices are not answering")
+    try:
+        yield
+    finally:
+        _device_lock.release()
+
+
+def _refresh_devices():
+    """PortAudio lists the devices once, when it starts. For headphones that
+    came or went since, and for the default input of now, it has to start
+    again. That would pull the ground from under any open stream: not done
+    while the recording's is open, and the preview of the settings is closed.
+    Caller holds _devices()."""
+    if _mic_stream is not None:
+        return
+    _close_mic_test()
+    try:
+        while sd._initialized:
+            sd._terminate()
+        sd._initialize()
+    except Exception:
+        log.exception("could not list the audio devices again")
+
+
+def _open_mic(callback):
+    """The default input, started. Whatever rate and channels the device has,
+    PortAudio makes 16 kHz mono of it. Caller holds _devices()."""
+    stream = sd.InputStream(
+        samplerate=SAMPLE_RATE, channels=1, dtype=np.float32,
+        callback=callback, blocksize=int(SAMPLE_RATE * 0.1),
+    )
+    try:
+        stream.start()
+    except Exception:
+        stream.close()
+        raise
+    return stream
+
+
+def _start_mic_test():
+    """Open a mic stream so the user can see live waveform feedback. Triggers
+    macOS' mic permission prompt the first time. Audio is NOT recorded: the
+    callback only broadcasts level events."""
+    global _mic_test_stream
+    if _mic_test_stream is not None:
+        return {"ok": True, "already_running": True}
+    try:
+        with _devices():
+            _refresh_devices()
+            _mic_test_stream = _open_mic(_mic_test_cb)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _close_mic_test():
+    """Caller holds _devices()."""
+    global _mic_test_stream
+    stream, _mic_test_stream = _mic_test_stream, None
+    if stream is not None:
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _mic_supervisor(stop: threading.Event):
+    """Own the recording's microphone from when /start has opened it. A device
+    that goes away (headphones out of reach, or out of battery) just stops
+    calling back: open the default input of now, and fill the time in between
+    with silence. Closes it when the recording ends."""
+    beat, quiet, tries, told, last = _mic_beat, 0.0, 0, False, time.monotonic()
+    try:
+        while not stop.wait(MIC_TICK):
+            # When this thread was held up, so were the callbacks: that says
+            # nothing about the device, and counts as two ticks at most.
+            now = time.monotonic()
+            passed, last = min(now - last, 2 * MIC_TICK), now
+            if _mic_beat != beat:
+                if tries:
+                    log.info("microphone: back after %d attempts", tries)
+                beat, quiet, tries = _mic_beat, 0.0, 0
+                if told:
+                    told = False
+                    _notice("mic_lost", False)
+                continue
+            quiet += passed
+            if tries:
+                _mic_away()
+            if quiet < min(MIC_QUIET * 2 ** min(tries, 5), MIC_RETRY):
+                continue
+            if not tries:
+                log.warning("microphone: nothing from it for %.1f s, opening the default one", quiet)
+                _mic_away()
+            elif not told:      # a new one is open, and as quiet
+                told = True
+                _notice("mic_lost", True)
+            quiet, tries = 0.0, tries + 1
+            if not _reopen_mic(stop) and not told and not stop.is_set():
+                told = True
+                _notice("mic_lost", True)
+            last = time.monotonic()
+    finally:
+        if told:
+            _notice("mic_lost", False)
+        try:
+            with _devices():
+                _close_mic(drain=not tries)     # one that is away has nothing, and may hang
+        except RuntimeError as e:
+            log.warning("microphone: %s", e)
+
+
+def _mic_away():
+    """Keep the mic's side of the recording going, with silence."""
+    global _mic_gap
+    with _buf_lock:
+        _mic_gap = True
+        if not _paused and _mic_gate_open():
+            _fill_mic()
+
+
+def _close_mic(drain: bool = False):
+    """*drain*: let it hand over what it still has. Caller holds _devices()."""
+    global _mic_stream
+    if _mic_stream is None:
+        return
+    try:
+        if drain:
+            _mic_stream.stop()
+    except Exception as e:
+        log.warning("microphone: did not stop: %s", e)
+    try:
+        _mic_stream.close()
+    except Exception as e:
+        log.warning("microphone: did not close: %s", e)
+    _mic_stream = None
+
+
+def _reopen_mic(stop: threading.Event) -> bool:
+    global _mic_stream
+    try:
+        with _devices():
+            _close_mic()
+            if stop.is_set():
+                return False
+            _refresh_devices()
+            _mic_stream = _open_mic(_mic_cb)
+        return True
+    except Exception as e:
+        log.warning("microphone: could not be opened again: %s", e)
+        return False
+
+
 def _mic_test_cb(indata, frames, time_info, status):
     """Mic callback used by onboarding's live-preview mode (not recording)."""
     samples = indata[:, 0]
@@ -3281,18 +3488,28 @@ def _mic_test_cb(indata, frames, time_info, status):
     _broadcast("mic_test_level", rms)
 
 
+def _mic_gate_open() -> bool:
+    return _sys_ready.is_set() or time.monotonic() >= _mic_gate_deadline
+
+
 def _mic_cb(indata, frames, time_info, status):
-    global _sys_bands
+    global _sys_bands, _mic_beat, _mic_gap, _mic_end
+    _mic_beat += 1
     # Withhold mic until system audio is READY so mic[0] and sys[0] share a
     # wall-clock start (the ScreenCaptureKit warmup made the mic lead system by
     # ~1s, and _mix_buffers overlays by index — a constant skew that smeared
     # overlapping speech). After MIC_GATE_GRACE we record anyway: mic-only
     # fallback (sys permission denied) or an unusually slow warmup.
-    gate_open = _sys_ready.is_set() or time.monotonic() >= _mic_gate_deadline
-    if not _paused and gate_open:
+    if not _paused and _mic_gate_open():
         samples = indata[:, 0].copy()
         with _buf_lock:
+            if _paused:
+                return      # since a moment ago
+            if _mic_gap:
+                _mic_gap = False
+                _fill_mic(len(samples))
             _mic_buf.append(samples)
+            _mic_end = _buf_cut + sum(map(len, _mic_buf)), time.monotonic()
         mic, sys_ = _bands(samples), _sys_bands
         _sys_bands = (0.0, 0.0, 0.0)    # stays silent if system audio stops
         _broadcast("level", {"bands": [max(a, b) for a, b in zip(mic, sys_)],
@@ -3868,6 +4085,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
     rather than spawning per-chunk threads — the consumer thread drains the
     queue serially. Also puts the audio on disk as it comes in (track.keep).
     """
+    global _buf_cut
     overlap_samples = int(SAMPLE_RATE * OVERLAP)
     _prompt_chain.clear()
     last_pause_state = False
@@ -3894,7 +4112,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
         # front of the buffers.
         with _buf_lock:
             sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
-            aligns = _sys_aligns
+            aligns = _sys_aligns, _mic_aligns
         now = time.time()
         track.keep(sys_blocks, mic_blocks, now)
         # The longer stream: when system audio stops for good it can leave a
@@ -3945,10 +4163,10 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
         with _buf_lock:
             # A stalled stream gives up only what it had: anything it received
             # since the snapshot is new. Unless it reconnected meanwhile and
-            # was padded up to the mic, including the part removed here.
-            padded = _sys_aligns != aligns
-            _drop_front(_sys_buf, used if padded else min(used, len(sa)))
-            _drop_front(_mic_buf, min(used, len(ma)))
+            # was filled up to the other, including the part removed here.
+            _drop_front(_sys_buf, used if _sys_aligns != aligns[0] else min(used, len(sa)))
+            _drop_front(_mic_buf, used if _mic_aligns != aligns[1] else min(used, len(ma)))
+            _buf_cut += used
         offset = track.origin / SAMPLE_RATE
         track.advance(used)
 
@@ -4963,36 +5181,15 @@ if __name__ == "__main__":
                 return {"ok": False, "granted": False, "error": str(e)}
 
         def start_mic_test(self):
-            """Open a mic stream so the user can see live waveform feedback.
-            Triggers macOS' mic permission prompt the first time. Audio is
-            NOT recorded — the callback only broadcasts level events."""
-            global _mic_test_stream
-            if _mic_test_stream is not None:
-                return {"ok": True, "already_running": True}
-            try:
-                _mic_test_stream = sd.InputStream(
-                    samplerate=SAMPLE_RATE,
-                    channels=1,
-                    dtype=np.float32,
-                    callback=_mic_test_cb,
-                    blocksize=int(SAMPLE_RATE * 0.1),
-                )
-                _mic_test_stream.start()
-                return {"ok": True}
-            except Exception as e:
-                _mic_test_stream = None
-                return {"ok": False, "error": str(e)}
+            return _start_mic_test()
 
         def stop_mic_test(self):
             """Close the onboarding mic-preview stream."""
-            global _mic_test_stream
-            if _mic_test_stream is not None:
-                try:
-                    _mic_test_stream.stop()
-                    _mic_test_stream.close()
-                except Exception:
-                    pass
-                _mic_test_stream = None
+            try:
+                with _devices():
+                    _close_mic_test()
+            except RuntimeError as e:
+                return {"ok": False, "error": str(e)}
             return {"ok": True}
 
         def save_transcript(self):
