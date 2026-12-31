@@ -509,6 +509,8 @@ def _append_line(text: str, tr: str = "", tag: str = "", ts: Optional[str] = Non
         end=None if end is None else round(end, 2), source=source)
     where = {}
     with _library.lock:
+        if meeting is not None and not _library.exists(meeting["id"]):
+            return      # deleted while this was being transcribed
         if meeting is not None:
             meeting["lines"].append(line)
             meeting["duration"] = max(meeting["duration"], line["end"] or 0.0)
@@ -944,7 +946,7 @@ def _unfinished() -> str:
         return "unsaved"
     if _recording:
         return "recording"
-    if _finishing:
+    if any(_library.exists(mid) for mid in list(_finishing)):   # not one thrown away
         return "finishing"
     if _uploading:
         return "uploading"
@@ -2029,6 +2031,8 @@ def _end_session(session: Session):
     m, track = session.meeting, session.track
     track.closed.wait(5)
     with _library.lock:
+        if not _library.exists(m["id"]):
+            return      # the user didn't want it
         if not m["lines"] and track.seconds < 1.0:
             # Started and stopped by mistake: nothing was recorded.
             meeting_audio.discard(_library, m["id"])
@@ -2871,9 +2875,10 @@ def route_meeting_rename(mid):
 
 @app.route("/meetings/<mid>", methods=["DELETE"])
 def route_meeting_delete(mid):
-    """Move a meeting, audio included, to the Trash."""
+    """Move a meeting, audio included, to the Trash. One that has just been
+    stopped can go too: what is left of it is then not transcribed any more."""
     with _library.lock:
-        if (busy := _busy(mid)) is not None:
+        if _meeting_state(mid) != "finishing" and (busy := _busy(mid)) is not None:
             return busy
         shown = next((m for m in _view if m["id"] == mid), None)
         try:
@@ -4408,7 +4413,8 @@ def _transcribe_consumer(api_key: str):
             continue
         audio, reason, started, info = item
         try:
-            _transcribe(audio, _session_key or api_key, reason, started, info)
+            if info is None or _library.exists(info.session.meeting["id"]):
+                _transcribe(audio, _session_key or api_key, reason, started, info)
             _broadcast("queue", _transcribe_queue.qsize())
         except Exception as e:
             print(f"transcribe failed: {e}", file=sys.stderr)

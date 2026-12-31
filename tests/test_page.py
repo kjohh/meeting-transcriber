@@ -378,6 +378,30 @@ class Live(PageCase, FakeDevices):
         self.click('[data-a="meeting"]')
         self.assertEqual(self.js("return document.querySelector('.m[aria-current=true]').dataset.m"), mid)
 
+    def test_thrown_away_right_after_the_end(self):
+        mid = self.running()
+        self.gate.clear()
+        self.talk()
+        self.click(f'.m[data-m="{mid}"]')
+        spin(0.3)
+        offered = lambda: "剛錄完的這場會自動存好" in self.bars()
+        self.assertFalse(offered())
+        stop = self.stop_in_background()
+        self.until(offered)
+        self.click(f'.m[data-m="{self.old}"]')          # about that one only
+        self.until(lambda: not offered())
+        self.click(f'.m[data-m="{mid}"]')
+        self.until(offered)
+        self.click('[data-a="drop"]')
+        self.until(f"return !document.querySelector('.m[data-m=\"{mid}\"]')")
+        self.until(lambda: self.lines() == ["0 old"])
+        self.assertEqual((offered(), os.listdir(self.trash)), (False, [mid]))
+        self.gate.set()
+        while stop.is_alive():
+            spin(0.05)
+        spin(0.3)
+        self.assertEqual(len(self.js("return [...document.querySelectorAll('.m')].map(e => e.dataset.m)")), 1)
+
     def test_the_end_does_not_interrupt_typing(self):
         self.running()
         self.js("document.hasFocus = () => true")       # in front, and not left with the cursor in it
