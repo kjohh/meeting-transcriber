@@ -2187,7 +2187,7 @@ def route_start():
     global _recording, _paused, _swift_proc, _mic_stream, _language, _backend
     global _chunk_worker_thread, _transcribe_consumer_thread, _local_worker
     global _sys_capture_thread, _mic_gate_deadline, _mix_gain_sys, _mix_gain_mic, _session
-    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap, _sys_owed
+    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap, _sys_owed, _sys_short
 
     data = request.json or {}
     language = data.get("language", "auto")
@@ -2242,7 +2242,7 @@ def route_start():
             _sys_buf.clear()
             _mic_buf.clear()
             _mic_end, _mic_gap = None, False
-            _sys_owed = 0
+            _sys_owed = _sys_short = 0
 
         # The last recording may still have chunks waiting. They stay in the
         # queue: each one knows its meeting.
@@ -3126,6 +3126,14 @@ _sys_aligns = _mic_aligns = 0
 # mends itself (DROP), it sends silence for all the time it was away, and this
 # much of that has been counted already. Guarded by _buf_lock.
 _sys_owed = 0
+_sys_short = 0      # the same, when it was too early to say whether it is away
+_sys_last = 0.0     # monotonic time of the capture's latest data
+
+
+def _sys_away() -> bool:
+    """Has the capture broken off? No two devices keep the same time, so being
+    a little behind means nothing. Caller holds _buf_lock."""
+    return time.monotonic() - _sys_last > STREAM_JITTER / SAMPLE_RATE
 
 
 def _align_sys_buf(incoming: int) -> None:
@@ -3133,8 +3141,8 @@ def _align_sys_buf(incoming: int) -> None:
     silence, so its audio lines up with the mic in the mix and the missing
     stretch isn't read as the remote side having stopped talking. Caller holds
     _buf_lock."""
-    global _sys_aligns, _sys_owed
-    _sys_owed = 0           # a new one doesn't send what the last one missed
+    global _sys_aligns, _sys_owed, _sys_short
+    _sys_owed = _sys_short = 0      # a new one doesn't send what the last one missed
     mic = sum(map(len, _mic_buf))
     if _mic_end and time.monotonic() - _mic_end[1] > 0.5:
         mic = max(mic, _mic_due() - _buf_cut)   # it is away too, and not filled up yet
@@ -3178,7 +3186,7 @@ def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
     always gets a 4-byte-aligned buffer (an unaligned buffer raises ValueError,
     which previously killed this thread silently and stranded the Swift process
     holding the audio tap)."""
-    global _sys_bands, _sys_owed
+    global _sys_bands, _sys_owed, _sys_short, _sys_last
     usable = len(data) - len(data) % 4
     if usable:
         samples = np.frombuffer(data[:usable], dtype=np.float32).copy()
@@ -3187,6 +3195,9 @@ def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
                 if not watch.connected:
                     _align_sys_buf(len(samples))
                     watch.connected = True
+                if _sys_away():
+                    _sys_owed += _sys_short
+                _sys_short, _sys_last = 0, time.monotonic()
                 late = min(_sys_owed, len(samples))
                 _sys_owed -= late
                 if late < len(samples):
@@ -4276,7 +4287,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
     rather than spawning per-chunk threads — the consumer thread drains the
     queue serially. Also puts the audio on disk as it comes in (track.keep).
     """
-    global _buf_cut, _sys_owed
+    global _buf_cut, _sys_owed, _sys_short
     overlap_samples = int(SAMPLE_RATE * OVERLAP)
     _prompt_chain.clear()
     last_pause_state = False
@@ -4355,11 +4366,18 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
             # A stalled stream gives up only what it had: anything it received
             # since the snapshot is new. Unless it reconnected meanwhile and
             # was filled up to the other, including the part removed here.
-            # The capture sends later what it is behind, so its side is always
+            # A capture that is away sends all of the time later: its side is
             # cut in full, and what isn't there yet is taken off that.
             have = sum(map(len, _sys_buf))
-            _drop_front(_sys_buf, used)
-            _sys_owed = _sys_owed + max(0, used - have) if _sys_aligns == aligns[0] else 0
+            if _sys_aligns != aligns[0]:
+                _drop_front(_sys_buf, used)
+                _sys_owed = _sys_short = 0
+            elif _sys_away():
+                _drop_front(_sys_buf, used)
+                _sys_owed += max(0, used - have)
+            else:       # its clock is a little slow, and it never sends that; or it has just broken off
+                _sys_short += max(0, used - have)
+                _drop_front(_sys_buf, min(used, len(sa)))
             _drop_front(_mic_buf, used if _mic_aligns != aligns[1] else min(used, len(ma)))
             _buf_cut += used
         offset = track.origin / SAMPLE_RATE
