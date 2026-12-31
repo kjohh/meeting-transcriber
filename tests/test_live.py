@@ -30,7 +30,7 @@ class FakeDevices(AppCase):
         for name, value in {
             "_transcribe_local": decode, "_speech_frames": speech,
             "_ensure_local_worker": lambda path: None, "_system_audio_permission": lambda: "denied",
-            "_sys_capture_supervisor": lambda: None, "_start_caffeinate": lambda: None,
+            "_sys_capture_supervisor": lambda watch: None, "_start_caffeinate": lambda: None,
             "_stop_caffeinate": lambda: None, "BINARY": __file__, "_session_key": "",
             "CHUNK_POLL": 0.005, "_transcribe_queue": A.queue.Queue(maxsize=8),
             "_consumer_should_exit": threading.Event(), "_transcribe_consumer_thread": None,

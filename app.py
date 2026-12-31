@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -60,15 +61,28 @@ SILENCE_THRESHOLD = 0.005       # per-frame RMS fallback, used only if the
 
 PORT = 0  # real port assigned at launch (bound to a free one; see __main__)
 
-# Consecutive failed system-audio (re)connects before we stop retrying and
-# fall back to mic-only for the rest of the session.
+# Consecutive failed system-audio (re)connects before we tell the user that
+# only the mic is recorded. From then on it is tried every SYS_RETRY seconds.
 MAX_SYS_RECONNECT = 5
+SYS_RETRY = 45.0
+# The helper sends zeros while nothing plays, so no bytes at all for this long
+# (and nothing from it on stderr either) means it hangs. It may still be waiting
+# for the user to answer macOS's question when the permission isn't settled.
+SYS_HANG, SYS_HANG_ASKING = 8.0, 60.0
 # A capture that starts fine but keeps breaking off. Every restart loses about
 # a second of the other side, so after this many drops in this many seconds
 # the user is told, again every SYS_REMIND seconds while it goes on, and the
 # all-clear waits until one capture has run for SYS_STEADY seconds.
 SYS_DROPS, SYS_DROP_WINDOW = 3, 30.0
 SYS_STEADY, SYS_REMIND = 15.0, 60.0
+# Seconds of nothing but zeros while some program plays before the user is told.
+# A call where nobody speaks looks the same, so once there has been sound in
+# this recording it takes much longer.
+SYS_SILENT, SYS_SILENT_LATER = 30, 180
+
+# /stop waits this long for the capture helper to end. What takes longer ends by
+# itself, without touching the next recording.
+STOP_WAIT = 6.0
 
 # Groq chat model used for EN→ZH live translation. Swap if Groq retires it
 # (llama-3.3-70b-versatile was shut down 2026-08-16). gpt-oss is a reasoning
@@ -424,6 +438,7 @@ _translate_enabled = False
 _translate_usage: dict = {"limit": 0, "used": 0, "remaining": 0, "reset": "", "exhausted": False}
 _swift_proc: Optional[subprocess.Popen] = None
 _sys_capture_thread: Optional[threading.Thread] = None
+_sys_audio: Optional["SysAudio"] = None     # of the recording in progress, or the last one
 _mic_stream = None
 _sse_clients: list[queue.Queue] = []
 _transcribing = False  # True while waiting for Groq response
@@ -436,6 +451,11 @@ def _broadcast(event_type: str, data):
             q.put_nowait({"type": event_type, "data": data})
         except queue.Full:
             pass
+
+
+def _notice(key: str, on: bool):
+    """Something the user has to know, until it is taken back."""
+    _broadcast("notice", {"key": key, "on": on})
 
 
 def _set_status(msg: str):
@@ -1808,6 +1828,9 @@ class Session:
     meeting: dict
     track: RecordingTrack
     labeler: speakers.SourceLabeler
+    # Set when the recording ends. Its own, so that a thread of this recording
+    # that is late to notice can't go on in the next one.
+    stop: threading.Event = field(default_factory=threading.Event)
     # Chunks not transcribed yet. The next recording may start before the last
     # one is through; each waits for its own.
     pending: int = 0
@@ -1884,18 +1907,30 @@ def _convert_audio(m: dict):
     threading.Thread(target=_do, daemon=True, name="convert-audio").start()
 
 
-def _note_system_audio_lost():
-    """System audio was given up on for the rest of the session: from here on
-    a voice on the mic may as well be the remote side out of the speakers."""
+def _note_system_audio(lost: bool):
+    """System audio was given up on (it is still tried now and then): from here
+    on a voice on the mic may as well be the remote side out of the speakers.
+    Or it is back after that, and the stretch without it goes into sys_gaps."""
     session = _session
     if session is None:
         return
     with _buf_lock:
         buffered = max(sum(map(len, _mic_buf)), sum(map(len, _sys_buf)))
+    at = round((session.track.origin + buffered) / SAMPLE_RATE, 2)
     with _library.lock:
-        session.meeting["sys_lost_at"] = round(session.track.origin / SAMPLE_RATE
-                                               + buffered / SAMPLE_RATE, 2)
-        _library.save(session.meeting)
+        m = session.meeting
+        if not lost and m["sys_lost_at"] is not None:
+            m.setdefault("sys_gaps", []).append([m["sys_lost_at"], at])
+        m["sys_lost_at"] = at if lost else None
+        try:
+            _library.save(m)
+        except OSError as e:    # the capture must not end over a full disk
+            log.warning("could not save the meeting: %s", e)
+
+
+def _without_system_audio(m: dict, at: float) -> bool:
+    return (m["sys_lost_at"] is not None and at >= m["sys_lost_at"]
+            or any(a <= at < b for a, b in m.get("sys_gaps", ())))
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
@@ -2006,7 +2041,7 @@ def route_start():
     global _recording, _paused, _swift_proc, _mic_stream, _language, _backend
     global _chunk_worker_thread, _transcribe_consumer_thread, _local_worker
     global _sys_capture_thread, _mic_gate_deadline, _mix_gain_sys, _mix_gain_mic, _session
-    global _session_key
+    global _session_key, _sys_audio
 
     data = request.json or {}
     language = data.get("language", "auto")
@@ -2055,6 +2090,7 @@ def route_start():
         _mix_gain_mic = 1.0
         _translate_ctx.clear()
         with _buf_lock:
+            _sys_audio = None       # whatever is left of the last one's capture is not for these buffers
             _sys_buf.clear()
             _mic_buf.clear()
 
@@ -2105,7 +2141,8 @@ def route_start():
         # (the monthly re-confirm / system stop). A transient drop self-heals
         # in ~1s instead of silently losing the rest of the meeting; only a
         # persistent failure (e.g. permission revoked) falls back to mic-only.
-        _sys_capture_thread = threading.Thread(target=_sys_capture_supervisor, daemon=True)
+        _sys_audio = SysAudio(session.stop, sys_perm)
+        _sys_capture_thread = threading.Thread(target=_sys_capture_supervisor, args=(_sys_audio,), daemon=True)
         _sys_capture_thread.start()
 
         _broadcast("state", {"recording": True, "paused": False})
@@ -2190,28 +2227,34 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
 
 @app.route("/stop", methods=["POST"])
 def route_stop():
-    global _recording, _paused, _swift_proc, _mic_stream
+    global _recording, _paused, _mic_stream
     global _chunk_worker_thread
 
     with _lifecycle_lock:
         if not _recording:
             return jsonify({"ok": True})  # idempotent
-        _recording = False
-        _paused = False
         _set_quit_guard(False)
 
         _stop_caffeinate()  # let the Mac sleep again once recording ends
 
+        chunk_worker = _chunk_worker_thread
+        session = _session
+        # The sources first: what they still hold is the end of the last
+        # sentence. Only then does the chunk worker hear that it is over. The
+        # helper is ended by the thread that started it, and one that hangs
+        # can hold this up for STOP_WAIT at most.
+        if session is not None:
+            session.stop.set()
         if _mic_stream:
             _mic_stream.stop()
             _mic_stream.close()
             _mic_stream = None
-        if _swift_proc:
-            _terminate_process(_swift_proc, "coreaudio_tap")
-            _swift_proc = None
-
-        chunk_worker = _chunk_worker_thread
-        session = _session
+        if _sys_capture_thread is not None:
+            _sys_capture_thread.join(STOP_WAIT)
+            if _sys_capture_thread.is_alive():
+                log.warning("stop: the capture helper is slow to end, not waiting for it")
+        _recording = False
+        _paused = False
         _chunk_worker_thread = None
         if session is not None:
             _finishing.add(session.meeting["id"])
@@ -2890,7 +2933,7 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
-_sys_aligns = 0  # times _align_sys_buf padded; see _chunk_worker
+_sys_aligns = 0  # times _align_sys_buf padded; see _cut_chunks
 
 
 def _align_sys_buf(incoming: int) -> None:
@@ -2905,72 +2948,178 @@ def _align_sys_buf(incoming: int) -> None:
         _sys_aligns += 1
 
 
-def _read_sys_stdout(proc):
-    """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
-    until EOF (proc died / was killed), we stop recording, OR we enter pause.
-    Returns either way — the supervisor decides whether that was a stop, a
-    pause (release the tap), or a drop to reconnect.
+def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
+    """Put bytes from the capture into _sys_buf; returns the odd ones left over.
 
     The pipe is opened unbuffered (bufsize=0), so a single read can return a
-    byte count that isn't a multiple of 4 — splitting a float32 sample across
-    two reads. We carry the trailing odd bytes into the next read so
-    np.frombuffer always gets a 4-byte-aligned buffer (an unaligned buffer
-    raises ValueError, which previously killed this thread silently and
-    stranded the Swift process holding the audio tap)."""
+    byte count that isn't a multiple of 4, splitting a float32 sample across
+    two reads. The odd bytes go in front of the next read so np.frombuffer
+    always gets a 4-byte-aligned buffer (an unaligned buffer raises ValueError,
+    which previously killed this thread silently and stranded the Swift process
+    holding the audio tap)."""
     global _sys_bands
+    usable = len(data) - len(data) % 4
+    if usable:
+        samples = np.frombuffer(data[:usable], dtype=np.float32).copy()
+        with _buf_lock:
+            if watch is _sys_audio:     # not that of a recording since ended
+                if not watch.connected:
+                    _align_sys_buf(len(samples))
+                    watch.connected = True
+                _sys_buf.append(samples)
+        _sys_bands = _bands(samples)
+        if samples.any():
+            watch.sound()
+    return data[usable:]
+
+
+def _read_sys_stdout(proc, watch: "SysAudio") -> bool:
+    """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
+    until EOF (proc died / was killed), we enter pause, OR it hangs: then the
+    result is True. When the recording ends it is told to finish, and what it
+    still has is read. The supervisor decides whether the end was a stop, a
+    pause (release the tap), or a drop to reconnect."""
     chunk = int(SAMPLE_RATE * 0.1) * 4  # 100ms of float32
-    carry = b""
-    tick = 0
-    while _recording and not _paused and proc.poll() is None:
-        try:
-            data = proc.stdout.read(chunk)
-        except Exception:
-            break
+    carry, give_up = b"", None
+    watch.connected, watch.alive = False, time.monotonic()
+    pipe = select.poll()
+    pipe.register(proc.stdout, select.POLLIN)
+    while not _paused:
+        now = time.monotonic()
+        if watch.stop.is_set():
+            if give_up is None:
+                give_up = now + 1
+                proc.terminate()
+            elif now > give_up:
+                break
+        if not pipe.poll(200):
+            if proc.poll() is not None:
+                break
+            if now - watch.alive > (SYS_HANG if watch.settled else SYS_HANG_ASKING):
+                return True
+            continue
+        data = proc.stdout.read(chunk)
         if not data:
             break
-        buf = carry + data
-        usable = len(buf) - (len(buf) % 4)
-        carry = buf[usable:]
-        if usable <= 0:
-            continue
-        samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
-        with _buf_lock:
-            if tick == 0:
-                _align_sys_buf(len(samples))
-            _sys_buf.append(samples)
-        tick += 1
-        _sys_bands = _bands(samples)
+        watch.alive, watch.settled = time.monotonic(), True
+        carry = _add_sys(watch, carry + data)
 
-    # Recover the in-flight pipe tail — the blocking 100ms reads leave up to
-    # ~100ms of remote speech buffered when we exit on /stop. Non-blocking drain.
+    # Recover the in-flight pipe tail when we leave while it still runs.
+    # Non-blocking drain.
     try:
         os.set_blocking(proc.stdout.fileno(), False)
-        rest = proc.stdout.read() or b""
-        buf = carry + rest
-        usable = len(buf) - (len(buf) % 4)
-        if usable > 0:
-            samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
-            with _buf_lock:
-                _sys_buf.append(samples)
-    except Exception:
+        _add_sys(watch, carry + (proc.stdout.read() or b""))
+    except OSError:
         pass
+    return False
 
 
-_sys_unstable = False  # the capture keeps breaking off; see SYS_DROPS
+class SysAudio:
+    """The other side's audio in one recording: what is known about it, and what
+    the user has been told. Called from the threads that read the capture."""
+
+    def __init__(self, stop: threading.Event, permission: str = "authorized"):
+        self.stop = stop
+        self.settled = permission == "authorized"   # not waiting for an answer from the user
+        self.alive = 0.0            # when the helper last gave a sign of life
+        self.connected = False      # this capture's audio is lined up with the mic
+        self._lock = threading.Lock()
+        self._denied = permission == "denied"   # /start said so, and no sound since
+        self._heard = False         # any sound at all
+        self._silent = False        # said: something plays, but only zeros come in
+        self._unstable = False      # said: it keeps breaking off
+        self._lost = False          # said: only the mic is recorded
+        self._drops: list[float] = []   # when audio that had started broke off
+        self._reminded = 0.0
+
+    def _all_clear(self):
+        # Without the permission a capture runs all the same, and delivers
+        # zeros: that it runs is no reason to take the warning back.
+        if not (self._denied or self._unstable or self._lost):
+            _broadcast("sys_audio", {"ok": True})
+
+    def ready(self, proc):
+        """A capture has started."""
+        with self._lock:
+            if self._lost:
+                self._lost = False
+                _note_system_audio(lost=False)
+            self._all_clear()
+            if self._unstable:
+                self._steady_later(proc)
+
+    def sound(self):
+        if self._heard and not (self._denied or self._silent):
+            return      # nearly always
+        with self._lock:
+            self._heard = True
+            if self._denied:
+                self._denied = False
+                self._all_clear()
+            self._take_back_silent()
+
+    def only_zeros(self, seconds: int):
+        """For so long, while some program was playing."""
+        with self._lock:
+            if self._silent or self._denied or self._lost or self.stop.is_set():
+                return      # said already, one way or another
+            if seconds >= (SYS_SILENT_LATER if self._heard else SYS_SILENT):
+                self._silent = True
+                _notice("sys_silent", True)
+
+    def _take_back_silent(self):
+        if self._silent:
+            self._silent = False
+            _notice("sys_silent", False)
+
+    def dropped(self, proc=None):
+        """Running audio broke off. *proc*: the helper that is mending it
+        itself; None when it has ended."""
+        now = time.monotonic()
+        with self._lock:
+            self._drops = [t for t in self._drops if now - t < SYS_DROP_WINDOW] + [now]
+            if len(self._drops) >= SYS_DROPS and (not self._unstable or now - self._reminded >= SYS_REMIND):
+                self._unstable, self._reminded = True, now
+                _broadcast("sys_audio", {"ok": False, "why": "unstable", "msg": "system audio keeps stopping"})
+            if proc is not None and self._unstable:
+                self._steady_later(proc)
+
+    def _steady_later(self, proc):
+        t = threading.Timer(SYS_STEADY, self._steady, args=(proc,))
+        t.daemon = True
+        t.start()
+
+    def _steady(self, proc):
+        """If that capture still runs and nothing broke since, all is well again."""
+        with self._lock:
+            if (self._unstable and not self.stop.is_set() and proc is _swift_proc and proc.poll() is None
+                    and time.monotonic() - self._drops[-1] >= SYS_STEADY):
+                self._unstable = False
+                log.info("system audio: steady again")
+                self._all_clear()
+
+    def lost(self, msg: str, for_good: bool = True):
+        """Nothing is being recorded of the other side. *for_good*: it doesn't
+        look as if that will change soon."""
+        with self._lock:
+            if self._lost:
+                return
+            _broadcast("sys_audio", {"ok": False, "msg": msg})
+            if for_good:
+                self._lost = True
+                _sys_ready.set()    # don't keep withholding the mic
+                _note_system_audio(lost=True)
+                _set_status("⚠ 錄不到電腦的聲音，目前只錄麥克風。")
+
+    def over(self):
+        with self._lock:
+            self._take_back_silent()
 
 
-def _sys_steady(proc):
-    """SYS_STEADY after a start: if that capture still runs, all is well again."""
-    global _sys_unstable
-    if _sys_unstable and _recording and proc is _swift_proc and proc.poll() is None:
-        _sys_unstable = False
-        log.info("system audio: steady again")
-        _broadcast("sys_audio", {"ok": True})
-
-
-def _watch_sys_stderr(proc, ready: threading.Event, said: list):
+def _watch_sys_stderr(proc, ready: threading.Event, said: list, watch: SysAudio):
     """Watch *proc*'s stderr; what it said about itself goes into *said*, for
-    the log. NOTE → the log, right away. READY → flag success + recording status. ERROR
+    the log. NOTE → the log, right away. READY → flag success + recording status.
+    DROP, SILENT → see SysAudio.dropped, only_zeros. ERROR
     (ScreenCaptureKit's didStopWithError, or a start failure) → kill the proc
     so the stdout reader unblocks and the supervisor can reconnect (the Swift
     side leaves the process alive but the stream dead after didStopWithError)."""
@@ -2984,16 +3133,19 @@ def _watch_sys_stderr(proc, ready: threading.Event, said: list):
         line = raw.decode(errors="replace").strip()
         if not line:
             continue
+        watch.alive = time.monotonic()
         if line == "READY":
             ready.set()
             _sys_ready.set()  # opens the mic-buffer gate (aligned start)
             _set_status("錄音中…")
-            if _sys_unstable:
-                t = threading.Timer(SYS_STEADY, _sys_steady, args=(proc,))
-                t.daemon = True
-                t.start()
-            else:
-                _broadcast("sys_audio", {"ok": True})
+            watch.ready(proc)
+            continue
+        if line.startswith("DROP:"):
+            watch.dropped(proc)
+            continue
+        if line.startswith("SILENT "):
+            log.info("system audio: only zeros for %s s while something plays", line[7:20])
+            watch.only_zeros(int(line[7:]))
             continue
         if line.startswith("NOTE:"):
             log.info("system audio: %s", line[5:300])
@@ -3024,89 +3176,102 @@ def _system_audio_permission() -> str:
     return out if out in ("authorized", "denied", "unknown") else "unknown"
 
 
-def _sys_capture_supervisor():
+def _sys_wait(stop: threading.Event, seconds: float):
+    """Until then, or until the recording ends or is paused: after a pause the
+    capture starts at once, whatever this was waiting for."""
+    until = time.monotonic() + seconds
+    while not _paused and time.monotonic() < until and not stop.wait(0.1):
+        pass
+
+
+def _sys_capture_supervisor(watch: SysAudio):
     """Own system-audio capture for the whole session and auto-reconnect on a
     mid-recording stream stop.
 
-    macOS can stop an in-flight ScreenCaptureKit stream (the monthly
-    screen-recording re-confirm, display sleep, or a system stop). Previously
-    that ended capture for the rest of the session — the remote side of the
-    meeting was silently lost. Here we re-spawn the Swift binary and resume,
-    with backoff, so a transient stop self-heals. A run that never reaches
-    READY is treated as a hard failure (permission likely missing) and we give
-    up after MAX_SYS_RECONNECT tries rather than retry-storming.
+    macOS can stop an in-flight capture (a device change, display sleep, or a
+    system stop), and the helper can hang. Previously that ended capture for
+    the rest of the session: the remote side of the meeting was silently lost.
+    Here we re-spawn the Swift binary and resume, with backoff, so a transient
+    stop self-heals. A run that never reaches READY is a failure (permission
+    likely missing): after MAX_SYS_RECONNECT of those in a row the user is told
+    that only the mic is recorded, and it is tried only now and then.
 
-    A capture that does start but breaks off every few seconds never gives up:
-    half of the other side is better than none. But the transcript turns to
-    nonsense (Whisper guesses at half sentences), so the user is told."""
-    global _swift_proc, _sys_unstable
+    A capture that does start but breaks off every few seconds goes on being
+    started at once: half of the other side is better than none. But the
+    transcript turns to nonsense (Whisper guesses at half sentences), so the
+    user is told.
+
+    Whichever way this ends, no helper is left behind: each is ended here, by
+    the thread that started it."""
+    global _swift_proc
+    stop = watch.stop
     fails = 0  # consecutive (re)connects that never started capturing
-    drops: list[float] = []  # when captures that had started broke off
-    reminded = 0.0
-    _sys_unstable = False
-    while _recording:
-        # Paused: don't hold a capture process. ScreenCaptureKit + replayd
-        # burn CPU for as long as the tap is open, so a "pause and walk away"
-        # shouldn't keep them spinning. We re-spawn on resume.
+    while not stop.is_set():
+        # Paused: don't hold a capture process. The tap burns CPU for as long
+        # as it is open, so a "pause and walk away" shouldn't keep it spinning.
+        # We re-spawn on resume.
         if _paused:
-            time.sleep(0.2)
+            fails = 0
+            stop.wait(0.2)
             continue
+        ready, said, began, hung = threading.Event(), [], time.monotonic(), False
         try:
             proc = subprocess.Popen(
                 [BINARY], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
             )
         except Exception as e:
-            _sys_ready.set()  # mic-only fallback: open the mic gate immediately
-            _note_system_audio_lost()
-            _broadcast("sys_audio", {"ok": False, "msg": f"spawn failed: {e}"})
-            _set_status("⚠ 無法錄製電腦的聲音，目前只錄麥克風。")
-            return
-        _swift_proc = proc
-        ready, said, began = threading.Event(), [], time.monotonic()
-        watcher = threading.Thread(target=_watch_sys_stderr, args=(proc, ready, said), daemon=True)
-        watcher.start()
+            log.warning("system audio: could not start the capture: %s", e)
+            watch.lost(f"spawn failed: {e}")
+            _sys_wait(stop, SYS_RETRY)
+            continue
+        ended = None
+        try:
+            _swift_proc = proc
+            watcher = threading.Thread(target=_watch_sys_stderr, args=(proc, ready, said, watch), daemon=True)
+            watcher.start()
+            hung = _read_sys_stdout(proc, watch)  # blocks until the stream ends, we stop, or we pause
+            ended = proc.poll()  # None: still running, and we are the ones to end it
+        except Exception:
+            log.exception("system audio: reading the capture failed")
+        finally:
+            _terminate_process(proc, "coreaudio_tap")
+            proc.stdout.close()
+            if _swift_proc is proc:
+                _swift_proc = None
 
-        _read_sys_stdout(proc)  # blocks until the stream ends, we stop, or we pause
-
-        if not _recording:
-            return  # normal /stop teardown — /stop already terminated the proc
-        ended = proc.poll()  # None: still running, and we are the ones to end it
-        _terminate_process(proc, "coreaudio_tap")
-        _swift_proc = None
-
-        if _paused:
-            # Released for a pause, not a failure. Loop back; the pause branch
-            # above idles until resume, then re-spawns. Don't touch `fails`.
+        if stop.is_set() or _paused:
+            # The end, or released for a pause: not a failure. The top of the
+            # loop knows what to do.
             continue
 
-        now = time.monotonic()
+        ran = time.monotonic() - began
         watcher.join(timeout=0.5)
-        log.warning("system audio: capture ended after %.1f s, started=%s exit=%s %s",
-                    now - began, ready.is_set(), proc.returncode if ended is None else ended,
-                    " | ".join(said))
-        fails = 0 if ready.is_set() else fails + 1
+        log.warning("system audio: capture %s after %.1f s, started=%s exit=%s %s",
+                    "hung" if hung else "ended", ran, ready.is_set(),
+                    proc.returncode if ended is None else ended, " | ".join(said))
+        # One that hangs again soon after it started is as good as one that
+        # never did.
+        fails = 0 if ready.is_set() and not (hung and ran < SYS_HANG + SYS_STEADY) else fails + 1
         if fails > MAX_SYS_RECONNECT:
-            _sys_ready.set()  # give up on system audio → don't keep withholding mic
-            _note_system_audio_lost()
-            _broadcast("sys_audio", {"ok": False, "msg": "system audio stopped"})
-            _set_status("⚠ 錄不到電腦的聲音，目前只錄麥克風。")
-            return
+            watch.lost("system audio stopped")
+            _sys_wait(stop, SYS_RETRY)
+            continue
         # A transient stream stop self-heals on the next spawn (usually < 1s).
         # Don't raise the banner for that: it flashes and vanishes, which only
         # alarms the user. Use the low-key status line; the banner is for
         # giving up (above) and for a capture that keeps breaking off.
         _set_status("電腦音訊短暫中斷，重新連線中…")
         if fails:
-            time.sleep(min(2 ** fails, 8))
+            if hung and fails > 1:      # that alone took SYS_HANG each time
+                watch.lost("system audio hangs", for_good=False)
+            _sys_wait(stop, min(2 ** fails, 8))
             continue
-        drops = [t for t in drops if now - t < SYS_DROP_WINDOW] + [now]
-        if len(drops) >= SYS_DROPS and (not _sys_unstable or now - reminded >= SYS_REMIND):
-            _sys_unstable, reminded = True, now
-            _broadcast("sys_audio", {"ok": False, "why": "unstable", "msg": "system audio keeps stopping"})
+        watch.dropped()
         # At once: every moment here is lost speech. Only one that broke off
         # right after starting gets a pause, not to spin.
-        if now - began < 1:
-            time.sleep(1)
+        if ran < 1:
+            _sys_wait(stop, 1)
+    watch.over()
 
 
 def _mic_test_cb(indata, frames, time_info, status):
@@ -4051,9 +4216,8 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
     seconds = len(audio) / SAMPLE_RATE
 
     def _add(text: str, start: float, end: float, source: str = "", **kw):
-        lost = meeting["sys_lost_at"] if meeting else None
-        if lost is not None and offset + start >= lost:
-            source = speakers.UNKNOWN   # see _note_system_audio_lost
+        if meeting and _without_system_audio(meeting, offset + start):
+            source = speakers.UNKNOWN
         _append_line(text, ts=_clock(started + start), start=offset + start, end=offset + end,
                      source=source, meeting=meeting, **kw)
 

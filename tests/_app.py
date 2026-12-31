@@ -17,6 +17,19 @@ import _env
 import app as A
 import meetings
 
+
+
+class _NoDevice:
+    """A test that forgets its stand-in must not record from a real microphone."""
+
+    def __init__(self, *_, **__):
+        raise RuntimeError("no audio devices in tests")
+
+
+A.sd.InputStream = _NoDevice
+A.sd._terminate = A.sd._initialize = lambda: None
+A.sd._initialized = 0
+
 SR = A.SAMPLE_RATE
 BLOCK = SR // 10
 
@@ -91,6 +104,7 @@ class AppCase(unittest.TestCase):
         for name, value in {
             "_library": self.library, "_lines": [], "_view": [], "_pending_draft": [],
             "_session": None, "_uploading": set(), "_recording": False, "_paused": False,
+            "_sys_capture_thread": None, "_sys_audio": None,
             "_mic_buf": [], "_sys_buf": [], "_prompt_chain": [], "_backend": "local", "_language": "en",
             "CONFIG_FILE": os.path.join(self.tmp, ".config.json"),
             "DRAFT_FILE": os.path.join(self.tmp, ".draft.json"),
@@ -102,7 +116,15 @@ class AppCase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._wait_idle)
+        self.addCleanup(self._stop_devices)
         self.http = A.app.test_client()
+
+    def _stop_devices(self):
+        """A test may end in the middle of a recording."""
+        if A._session is not None:
+            A._session.stop.set()
+            if A._sys_capture_thread is not None:
+                A._sys_capture_thread.join(10)
 
     def _wait_idle(self):
         for t in threading.enumerate():
