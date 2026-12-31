@@ -76,6 +76,7 @@ button svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7
 const $ = id => document.getElementById(id), root = document.body.classList;
 const tell = (kind, more) => window.webkit?.messageHandlers?.strip?.postMessage({kind, ...more});
 let recording = false, paused = false, wrapping = false, visible = false, translate = false, last = null, deaf = 0, deafTo = 'bSysS', gap = '', open = false;
+let notes = [], noteTo = 0;                 // notices of the server, and until when the last one is said
 /* style: how the user last had it (saved by the server). now: what that comes to on this screen. */
 let style = {mode: 'notch', rows: 1, captions: false, talk: false}, notch = null, now = '';
 
@@ -130,7 +131,9 @@ function refit() {
   fit();
 }
 /* What must be said even where captions are not shown. */
-const message = () => wrapping ? 'wrap' : deaf && Date.now() < deaf ? deafTo : gap;
+const NOTES = {mic_lost: 'bMicS', sys_silent: 'bQuietS', not_saved: 'bSaveS', audio_lost: 'bAudioS'};
+const noted = () => Date.now() < noteTo && notes.length ? NOTES[notes.at(-1)] : '';
+const message = () => wrapping ? 'wrap' : noted() || (deaf && Date.now() < deaf ? deafTo : gap);
 function speak() {
   const m = message();
   $('fl').classList.toggle('duo', translate && now === 'cap');
@@ -141,6 +144,7 @@ function speak() {
     return last ? say(last.source, last.text, translate && last.tr) : say('', tx('wait'));
   }
   if (wrapping) return say('', tx('wrap'));
+  if (noted()) return say('', tx(noted()));
   if (paused) return say('', tx('paused'));
   if (deaf && Date.now() < deaf) return say('', tx(deafTo));
   if (gap) return say('', tx(gap));
@@ -286,7 +290,19 @@ function state(d) {
 }
 
 /* The other side can't be heard. Said for a while, then only the dot tells. */
-function hears(on, why) { deafTo = why === 'unstable' ? 'bSysUS' : 'bSysS'; deaf = on ? 0 : Date.now() + 8000; root.toggle('deaf', !on); if (!on) setTimeout(() => visible && speak(), 8100); }
+function hears(on, why) { deafTo = why === 'unstable' ? 'bSysUS' : 'bSysS'; deaf = on ? 0 : Date.now() + 8000; amber(); if (!on) setTimeout(() => visible && speak(), 8100); }
+
+/* The same for the notices of the server (_notice in app.py). */
+function note(keys) {
+  keys = keys.filter(k => NOTES[k]);
+  const more = keys.some(k => !notes.includes(k));
+  if (!more && keys.length === notes.length) return;
+  notes = keys;
+  if (more) { noteTo = Date.now() + 8000; setTimeout(() => visible && speak(), 8100); }
+  amber();
+  if (visible) speak();
+}
+const amber = () => root.toggle('deaf', !!deaf || notes.length > 0);
 
 /* A part that could not be transcribed, or was skipped, stays said until the
    next line that worked: the last caption would look like silence. */
@@ -313,7 +329,8 @@ function names() {
 function look(l) { Aurora.palette(l.palette); root.toggle('mono', l.palette === 'mono'); LANG = l.lang; names(); if (visible) speak(); }
 es.onmessage = ({data}) => {
   const {type, data: d, ...init} = JSON.parse(data);
-  if (type === 'init') { translate = init.translate; Object.assign(style, init.strip); look(init.look); state(init); arrange(); }
+  if (type === 'init') { translate = init.translate; Object.assign(style, init.strip); look(init.look); state(init); note(init.notices || []); arrange(); }
+  else if (type === 'notice') note([...notes.filter(k => k !== d.key), ...d.on ? [d.key] : []]);
   else if (type === 'state') state(d);
   else if (type === 'level') voice.hear(d);
   else if (type === 'look') look(d);

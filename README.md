@@ -95,7 +95,7 @@ DEVELOPER_ID="Developer ID Application: HAO HSIANG HSIA (R7RB39B5XN)" NOTARY_PRO
 ## 技術細節
 
 - **系統音擷取**：Swift binary 用 Core Audio process tap (macOS 14.4+)，權限是「僅系統音訊錄製」，不需要 BlackHole 等虛擬音訊裝置
-- **行事曆**（選用）：匯出時勾「會議資訊」再按「開啟」才會要求權限。只讀取，只帶入會議名稱、時間和人名，不含 email、備註、地點和連結
+- **行事曆**（選用）：按「開啟」才會要求權限。開啟後每次錄音自動帶入行事曆上的會議名稱，並記下排定時間和受邀的人，存在這台 Mac 的會議檔案裡；設定頁可以關掉。只讀取，只帶入會議名稱、時間和人名，不含 email、備註、地點和連結
 - **前端即時更新**：Server-Sent Events (`/events`)
 - **設定儲存**：
   - Source mode：`./.config.json` + `./.vocab.local`（gitignored）

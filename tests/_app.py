@@ -17,6 +17,19 @@ import _env
 import app as A
 import meetings
 
+
+
+class _NoDevice:
+    """A test that forgets its stand-in must not record from a real microphone."""
+
+    def __init__(self, *_, **__):
+        raise RuntimeError("no audio devices in tests")
+
+
+A.sd.InputStream = _NoDevice
+A.sd._terminate = A.sd._initialize = lambda: None
+A.sd._initialized = 0
+
 SR = A.SAMPLE_RATE
 BLOCK = SR // 10
 
@@ -87,10 +100,12 @@ class AppCase(unittest.TestCase):
         self.events = []
         self.library = meetings.MeetingStore(
             os.path.join(self.tmp, "meetings"),
-            trash=lambda p: shutil.move(p, os.path.join(self.trash, os.path.basename(p))))
+            trash=lambda p: shutil.move(p, os.path.join(self.trash, os.path.basename(p))),
+            on_unsaved=lambda on: A._unsaved_changed(on))
         for name, value in {
-            "_library": self.library, "_lines": [], "_view": [], "_pending_draft": [],
+            "_library": self.library, "_notices": [], "_finishing": set(), "_lines": [], "_view": [], "_pending_draft": [],
             "_session": None, "_uploading": set(), "_recording": False, "_paused": False,
+            "_mic_end": None, "_mic_gap": False, "_mic_thread": None, "_sys_capture_thread": None, "_sys_audio": None,
             "_mic_buf": [], "_sys_buf": [], "_prompt_chain": [], "_backend": "local", "_language": "en",
             "CONFIG_FILE": os.path.join(self.tmp, ".config.json"),
             "DRAFT_FILE": os.path.join(self.tmp, ".draft.json"),
@@ -102,11 +117,20 @@ class AppCase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._wait_idle)
+        self.addCleanup(self._stop_devices)
         self.http = A.app.test_client()
+
+    def _stop_devices(self):
+        """A test may end in the middle of a recording."""
+        if A._session is not None:
+            A._session.stop.set()
+            for t in (A._mic_thread, A._sys_capture_thread):
+                if t is not None:
+                    t.join(10)
 
     def _wait_idle(self):
         for t in threading.enumerate():
-            if t.name in ("convert-audio", "retranscribe", "tidy-audio", "upload"):
+            if t.name in ("convert-audio", "retranscribe", "tidy-audio", "upload", "calendar-name"):
                 t.join(60)
 
     def get(self, path, status=200):

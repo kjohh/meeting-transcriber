@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import fcntl
 import io
 import json
 import logging
@@ -10,6 +11,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import signal
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import threading
 import time
 import wave
 from collections import Counter, deque
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -60,15 +63,33 @@ SILENCE_THRESHOLD = 0.005       # per-frame RMS fallback, used only if the
 
 PORT = 0  # real port assigned at launch (bound to a free one; see __main__)
 
-# Consecutive failed system-audio (re)connects before we stop retrying and
-# fall back to mic-only for the rest of the session.
+# Consecutive failed system-audio (re)connects before we tell the user that
+# only the mic is recorded. From then on it is tried every SYS_RETRY seconds.
 MAX_SYS_RECONNECT = 5
+SYS_RETRY = 45.0
+# The helper sends zeros while nothing plays, so no bytes at all for this long
+# (and nothing from it on stderr either) means it hangs. It may still be waiting
+# for the user to answer macOS's question when the permission isn't settled.
+SYS_HANG, SYS_HANG_ASKING = 8.0, 60.0
 # A capture that starts fine but keeps breaking off. Every restart loses about
 # a second of the other side, so after this many drops in this many seconds
 # the user is told, again every SYS_REMIND seconds while it goes on, and the
 # all-clear waits until one capture has run for SYS_STEADY seconds.
 SYS_DROPS, SYS_DROP_WINDOW = 3, 30.0
 SYS_STEADY, SYS_REMIND = 15.0, 60.0
+# Seconds of nothing but zeros while some program plays before the user is told.
+# A call where nobody speaks looks the same (someone who joined early), so not
+# at once, and once there has been sound in this recording much later.
+SYS_SILENT, SYS_SILENT_LATER = 90, 180
+
+# The microphone calls back every 100 ms, paused or not. When it hasn't for
+# MIC_QUIET seconds its device is gone, and the default one of now is opened;
+# again after 4, 8 and then every MIC_RETRY seconds while that doesn't help.
+MIC_TICK, MIC_QUIET, MIC_RETRY = 0.25, 2.0, 10.0
+
+# /stop waits this long for the devices to be let go. What takes longer ends by
+# itself, without touching the next recording.
+STOP_WAIT = 6.0
 
 # Groq chat model used for EN→ZH live translation. Swap if Groq retires it
 # (llama-3.3-70b-versatile was shut down 2026-08-16). gpt-oss is a reasoning
@@ -339,15 +360,18 @@ _mix_gain_mic = 1.0
 _chunk_worker_thread: Optional[threading.Thread] = None
 _transcribe_consumer_thread: Optional[threading.Thread] = None
 _mic_test_stream = None  # separate stream used by onboarding mic preview
+# Held for every call that opens, closes or lists audio devices; see _devices.
+_device_lock = threading.Lock()
 _main_window = None      # pywebview window; set in __main__
 _on_language = None      # called with the new interface language; set in __main__
 _on_recording = None     # called with True / False (and whether the window may go); set in __main__
 
 
 def _set_quit_guard(on: bool):
-    """Ask before closing the window only while a recording is running.
-    pywebview reads `confirm_close` at close time, so flipping it here is
-    enough (a custom `closing` handler that opens a dialog deadlocks ⌘Q)."""
+    """Ask before closing the window. pywebview reads `confirm_close` at close
+    time, so flipping it here is enough (a custom `closing` handler that opens
+    a dialog deadlocks ⌘Q). _before_quit sets it from _unfinished(), which
+    knows about more than a running recording."""
     if _main_window is not None:
         _main_window.confirm_close = on
 
@@ -377,6 +401,11 @@ _download_lock = threading.Lock()
 # per recording session, started at /start and reaped at /stop.
 _local_worker: Optional["LocalWhisperWorker"] = None
 _local_worker_lock = threading.Lock()
+# Whose model the one local worker has: held from deciding that until it is
+# loaded, by /start (local) and by files. Loading takes seconds, so a file must
+# not hold _lifecycle_lock meanwhile: pausing and stopping would wait for it.
+# Taken before _lifecycle_lock, never while holding that.
+_model_lock = threading.Lock()
 
 # Prompt chain — last N transcript segments fed back as conditioning. Whisper's
 # prompt window is ~224 tokens, so we cap by char count and keep only recent.
@@ -411,7 +440,7 @@ _buf_lock = threading.Lock()
 # _library.lock.
 _lines: list[dict] = []
 _view: list[dict] = []
-_library = meetings.MeetingStore(MEETINGS_DIR)
+_library = meetings.MeetingStore(MEETINGS_DIR, on_unsaved=lambda on: _unsaved_changed(on))
 
 # EN→ZH live translation toggle. Off by default — the user opts in per session.
 # Mirrors the config "translate" flag; set on launch and via /translate.
@@ -424,7 +453,14 @@ _translate_enabled = False
 _translate_usage: dict = {"limit": 0, "used": 0, "remaining": 0, "reset": "", "exhausted": False}
 _swift_proc: Optional[subprocess.Popen] = None
 _sys_capture_thread: Optional[threading.Thread] = None
-_mic_stream = None
+_sys_audio: Optional["SysAudio"] = None     # of the recording in progress, or the last one
+_mic_stream = None              # the latest one; each belongs to the _mic_supervisor that closes it
+_mic_thread: Optional[threading.Thread] = None
+_mic_beat = 0                   # counts the mic's callbacks
+# Guarded by _buf_lock:
+_mic_gap = False                # the mic has been away: its next block is preceded by silence
+_mic_end: Optional[tuple[int, float]] = None    # where the mic's audio ends: (sample, monotonic time)
+_buf_cut = 0                    # samples taken off the front of the buffers so far
 _sse_clients: list[queue.Queue] = []
 _transcribing = False  # True while waiting for Groq response
 _sys_bands = (0.0, 0.0, 0.0)    # see _bands
@@ -436,6 +472,25 @@ def _broadcast(event_type: str, data):
             q.put_nowait({"type": event_type, "data": data})
         except queue.Full:
             pass
+
+
+# What the user has to know for as long as it is so, in the order it began. A
+# notice is a key; its words are in static/text.js, and both windows show it.
+#   mic_lost    the microphone stopped and can't be reopened
+#   sys_silent  something is playing, but nothing of it is captured
+#   not_saved   a transcript is not on disk; tried again until it is
+#   audio_lost  the recording could not be written on; the transcript goes on
+_notices: list[str] = []
+
+
+def _notice(key: str, on: bool):
+    """Turn a notice on or off. A page that connects later gets the ones that
+    are on from its first event."""
+    if on and key not in _notices:
+        _notices.append(key)
+    elif not on and key in _notices:
+        _notices.remove(key)
+    _broadcast("notice", {"key": key, "on": on})
 
 
 def _set_status(msg: str):
@@ -541,35 +596,117 @@ def check_for_update():
 
 def _calendar_event(m: dict) -> tuple[str, Optional[dict]]:
     """(state, event) of the calendar entry this recording belongs to; the
-    states are in calendar_events.py. Looked up each time and never stored: it
-    goes by the time of the recording, so renaming the meeting changes nothing.
+    states are in calendar_events.py. The one kept with the meeting if there is
+    one, otherwise looked up. It goes by the time of the recording, so renaming
+    the meeting changes nothing.
     Only `clock` is a time we measured. Imported files don't have it, and the
     start of a draft from an old version is a guess."""
+    if m["event"]:
+        return "found", m["event"]
     if not m["clock"]:
         return "unknown", None
+    return _look_up_event(m)
+
+
+def _look_up_event(m: dict, seconds: float = 0.0) -> tuple[str, Optional[dict]]:
+    """*seconds*: take the recording to be at least this long."""
     import calendar_events      # here, so that nothing of it is loaded before it is needed
     at, epoch = m["clock"][-1]
-    return calendar_events.find(m["clock"][0][1], epoch + max(0.0, (m["duration"] or 0.0) - at))
+    start = m["clock"][0][1]
+    return calendar_events.find(start, max(start + seconds, epoch + max(0.0, (m["duration"] or 0.0) - at)))
 
 
-def _event_lines(event: Optional[dict], en: bool) -> list[tuple[str, str]]:
+# ── Meetings named by the calendar ──
+#
+# Once the user has turned it on, every recording is looked up when it starts
+# (so that the name is there during the meeting) and again when it is over (when
+# it is known how long it was). While it is off, nothing touches the calendar.
+
+# A recording that has just started is looked up as if it were this long. With
+# its first second alone, the meeting before would win when it starts early.
+CALENDAR_AHEAD = 15 * 60.0
+
+
+def _name_by_calendar(mid: str, ahead: float = 0.0) -> str:
+    """Keep the calendar entry of a recording with it and take its title,
+    unless the user has typed one. Returns the state of the calendar."""
+    try:
+        m = _library.snapshot(mid)
+        if m["kind"] != "recording" or not m["clock"]:
+            return "unknown"
+        state, event = _look_up_event(m, ahead)
+        if state not in ("found", "none"):
+            return state
+        with _library.edit(mid) as m:
+            if ahead and m["ended"]:
+                return state        # over already: the look at its end knows better
+            untouched = m["title"] in (meetings.default_title(m), m["event_title"])
+            m["event"] = {k: event[k] for k in ("title", "start", "end", "people")} if event else {}
+            m["event_title"] = m["event"].get("title", "")
+            m["event_guess"] = bool(ahead)
+            if untouched:
+                m["title"] = m["event_title"] or meetings.default_title(m)
+        _broadcast_meeting(m)
+        return state
+    except meetings.MeetingNotFound:
+        return "unknown"            # deleted in the meantime
+    except Exception as e:
+        log.warning("meeting not named by the calendar: %s", type(e).__name__)
+        return "off"
+
+
+def _name_soon(mid: str, ahead: float = 0.0):
+    """In the background: the calendar may take seconds to answer."""
+    if load_calendar() == "on":
+        threading.Thread(target=_name_by_calendar, args=(mid, ahead), daemon=True, name="calendar-name").start()
+
+
+def _name_the_rest():
+    """The recordings that were never looked up, or only when they had just
+    started (the app ended before they did), newest first."""
+    def _do():
+        for s in _library.list():
+            if load_calendar() != "on":
+                return
+            if s["kind"] != "recording" or _meeting_state(s["id"]) != "ready":
+                continue
+            try:
+                m = _library.get(s["id"])
+                known = m["event"] is not None and not m["event_guess"]
+            except Exception:
+                continue
+            if not known and _name_by_calendar(s["id"]) not in ("found", "none", "unknown"):
+                return              # not allowed, or not answering
+
+    if load_calendar() == "on":
+        threading.Thread(target=_do, daemon=True, name="calendar-name").start()
+
+
+def _event_lines(event: Optional[dict], en: bool, title: str) -> list[tuple[str, str]]:
     if event is None:
         return []
     start, end = (datetime.fromtimestamp(event[k]) for k in ("start", "end"))
     until = end.strftime("%H:%M" if end.date() == start.date() else "%Y-%m-%d %H:%M")
-    rows = [("Calendar entry" if en else "行事曆名稱", event["title"]),
+    rows = [("Calendar entry" if en else "行事曆名稱", event["title"] if event["title"] != title else ""),
             ("Scheduled" if en else "排定時間", f"{start:%Y-%m-%d %H:%M} - {until}"),
             ("Invited" if en else "受邀的人", (", " if en else "、").join(event["people"]))]
     return [r for r in rows if r[1]]
 
 
+def _title(m: dict, en: bool) -> str:
+    """The title for an export. One that nobody chose is in Chinese on disk;
+    the page shows it in the language of the interface as well."""
+    default = m["kind"] == "recording" and m["title"] == meetings.default_title(m)
+    return re.sub(r"^會議 (?=\d{4}-)", "Meeting ", m["title"]) if en and default else m["title"]
+
+
 def _about(m: dict, en: bool) -> list[tuple[str, str]]:
     minutes = max(1, round((m.get("duration") or 0) / 60))
     vocab = (", " if en else "、").join(_vocab_lines())
-    return [("Meeting" if en else "會議", m["title"]),
+    return [("Meeting" if en else "會議", _title(m, en)),
             ("Time" if en else "時間", m["started"].replace("T", " ")[:16]),
             ("Length" if en else "長度", f"{minutes} min" if en else f"{minutes} 分鐘"),
-            *_event_lines(_calendar_event(m)[1], en),
+            *_event_lines(_calendar_event(m)[1], en, m["title"]),
             *([("Vocabulary" if en else "詞彙", vocab)] if vocab else [])]
 
 
@@ -640,10 +777,13 @@ def format_transcript(lines: list[dict], fmt: str, meeting: Optional[dict] = Non
     start time go into the Markdown header."""
     if fmt != "md":
         return "\n".join(_format_line(l, _who(l, meeting)) for l in lines)
-    about = [f"- 會議時間：{meeting['started'].replace('T', ' ')[:16]}"] if meeting else []
-    out = [f"# {meeting['title'] if meeting else '會議逐字稿'}", "", *about,
-           f"- 匯出時間：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
-           f"- 段數：{sum(1 for l in lines if l.get('tag') != 'dropped')}", ""]
+    en = load_look()["lang"] == "en"
+    rows = [("Exported" if en else "匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            ("Lines" if en else "段數", sum(1 for l in lines if l.get("tag") != "dropped"))]
+    if meeting:
+        rows.insert(0, ("Meeting time" if en else "會議時間", meeting["started"].replace("T", " ")[:16]))
+    out = [f"# {_title(meeting, en) if meeting else 'Transcript' if en else '會議逐字稿'}", "",
+           *(f"- {k}{': ' if en else '：'}{v}" for k, v in rows), ""]
     for l in lines:
         head = f"**{l.get('ts', '')}**"
         tag = l.get("tag", "")
@@ -680,10 +820,87 @@ def save_export_format(fmt: str):
 _pending_draft: list[str] = []
 
 
-def open_library():
+# Seconds between attempts to write what a full disk refused.
+SAVE_RETRY = 10.0
+
+
+def _unsaved_changed(on: bool):
+    """The library has a transcript it can't write, or none any more. Called
+    under its lock."""
+    _notice("not_saved", on)
+    if on:
+        threading.Thread(target=_retry_saves, args=(_library,), daemon=True, name="save-retry").start()
+
+
+def _retry_saves(library: meetings.MeetingStore):
+    time.sleep(SAVE_RETRY)
+    while library.retry():
+        time.sleep(SAVE_RETRY)
+
+
+# Held for as long as this process lives, see claim_data_folder().
+_data_lock = None
+
+
+def claim_data_folder(wait: float = 2.0) -> Optional[bool]:
+    """One copy of the app at a time may work on the data folder: a second one
+    would take the meeting being recorded for one that crashed, and convert and
+    delete its audio while it is written. True: it is ours, until this process
+    ends in whatever way (macOS lets go of the lock then). False: another copy
+    has it. None: can't tell, not every kind of volume has locks.
+    *wait*: a copy that is just quitting may need a moment."""
+    global _data_lock
+    until = time.monotonic() + wait
+    try:
+        f = open(os.path.join(_user_data_dir(), ".lock"), "a+")
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    f.close()
+                    return False
+                time.sleep(0.1)
+    except OSError as e:
+        log.warning("the data folder can't be locked: %s", e)
+        return None
+    _data_lock = f
+    try:
+        f.truncate(0)
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass            # a full disk; only bring_up_other_copy() needs it
+    return True
+
+
+def bring_up_other_copy():
+    """Show the copy that has the data folder, instead of starting this one."""
+    try:
+        with open(os.path.join(_user_data_dir(), ".lock")) as f:
+            pid = int(f.read())
+        import AppKit
+        other = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if other is None:
+            return
+        other.unhide()          # while recording its window is put away
+        other.activateWithOptions_(AppKit.NSApplicationActivateAllWindows
+                                   | AppKit.NSApplicationActivateIgnoringOtherApps)
+        # macOS may refuse one app that activates another; opening it always works.
+        if _is_frozen_bundle() and other.bundleURL() is not None:
+            subprocess.run(["open", str(other.bundleURL().path())], timeout=10)
+    except Exception as e:
+        print(f"NOTE: could not show the running copy: {e}", file=sys.stderr)
+
+
+def open_library(alone: bool = True):
     """At launch, before the page loads: move the old draft in, close meetings
-    a crash left open, and leave the slow part (audio) to a thread."""
+    a crash left open, and leave the slow part (audio) to a thread. Not without
+    the lock on the data folder: what looks left behind may be in use."""
     global _pending_draft
+    if not alone:
+        return
     try:
         _library.migrate_draft(DRAFT_FILE)
     except Exception:
@@ -697,6 +914,7 @@ def open_library():
     except Exception:
         log.exception("could not read the meeting library")
     threading.Thread(target=_tidy_audio, daemon=True, name="tidy-audio").start()
+    _name_the_rest()
 
 
 def _tidy_audio():
@@ -717,6 +935,20 @@ def _mark_unsaved(on: bool):
         for m in _view:
             m["unsaved"] = on
             _library.save(m)
+
+
+def _unfinished() -> str:
+    """What would be lost or cut short if the app ended now, the worst first:
+    a key of QUIT_WORDS, or ""."""
+    if _library.unsaved():
+        return "unsaved"
+    if _recording:
+        return "recording"
+    if _finishing:
+        return "finishing"
+    if _uploading:
+        return "uploading"
+    return "retranscribing" if _retranscribe["active"] else ""
 
 
 def _meeting_state(mid: str) -> str:
@@ -742,9 +974,12 @@ def _meeting_summary(m: dict) -> dict:
 
 
 def _broadcast_meeting(m: dict):
-    """Tell the page that a meeting is new or has changed (not its lines)."""
+    """Tell the page that a meeting is new or has changed (not its lines).
+    Background work may still hold one that the user has deleted: the page
+    would list it again."""
     with _library.lock:
-        _broadcast("meeting", _meeting_summary(m))
+        if _library.exists(m["id"]):
+            _broadcast("meeting", _meeting_summary(m))
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -909,6 +1144,18 @@ def load_audio_retention() -> str:
 
 def save_audio_retention(value: str):
     _save_setting("audio_retention", value)
+
+
+def load_calendar() -> str:
+    """Whether recordings take their name from the calendar: "on", "off", or
+    "" when the user hasn't decided yet."""
+    v = _read_config().get("calendar")
+    return v if v in ("on", "off") else ""
+
+
+def save_calendar(value: str):
+    _save_setting("calendar", value)
+    _broadcast("calendar", value)
 
 
 # How the app looks. The palettes themselves live in static/aurora.js.
@@ -1709,12 +1956,14 @@ class RecordingTrack:
             with _library.lock:
                 self._meeting["clock"].append([round(self.origin / SAMPLE_RATE, 2), round(epoch, 2)])
                 _library.save(self._meeting)
+            if len(self._meeting["clock"]) == 1:    # before this there is no time to look up
+                _name_soon(self._meeting["id"], CALENDAR_AHEAD)
 
     def _failed(self, e: Exception) -> None:
         """Out of disk space or the like: the transcript goes on without it."""
         log.error("recording to disk stopped: %s", e)
         self._writer = None  # what is on disk so far is kept
-        _set_status("⚠ 無法寫入錄音檔，這場會議接下來只保留逐字稿。")
+        _notice("audio_lost", True)     # until the next recording or upload
 
 
 @dataclass
@@ -1723,6 +1972,9 @@ class Session:
     meeting: dict
     track: RecordingTrack
     labeler: speakers.SourceLabeler
+    # Set when the recording ends. Its own, so that a thread of this recording
+    # that is late to notice can't go on in the next one.
+    stop: threading.Event = field(default_factory=threading.Event)
     # Chunks not transcribed yet. The next recording may start before the last
     # one is through; each waits for its own.
     pending: int = 0
@@ -1745,6 +1997,10 @@ class ChunkInfo:
     offset: float           # seconds on the meeting's timeline of its first sample
     mic: np.ndarray
     sys: np.ndarray
+    # As they were when it was spoken; the user may have changed them since.
+    # "": as they are now.
+    language: str = ""
+    backend: str = ""
 
 
 _session: Optional[Session] = None
@@ -1758,6 +2014,7 @@ def _begin_session(language: str, backend: str) -> Session:
         kind="recording", language=language, backend=backend, sys_speech=0.0, unsaved=True,
         model=resolve_local_model(language)[0] if backend == "local" else load_cloud_model())
     keep = load_audio_retention() != "off"
+    _notice("audio_lost", False)
     track = RecordingTrack(m, os.path.join(_library.dir(m["id"]), meeting_audio.WAV) if keep else None)
     with _library.lock:
         if track.on_disk:
@@ -1784,6 +2041,7 @@ def _end_session(session: Session):
             m["audio"]["state"] = "converting"
         _library.save(m)
     _broadcast_meeting(m)
+    _name_soon(m["id"])
     _convert_audio(m)
 
 
@@ -1798,18 +2056,27 @@ def _convert_audio(m: dict):
     threading.Thread(target=_do, daemon=True, name="convert-audio").start()
 
 
-def _note_system_audio_lost():
-    """System audio was given up on for the rest of the session: from here on
-    a voice on the mic may as well be the remote side out of the speakers."""
+def _note_system_audio(lost: bool):
+    """System audio was given up on (it is still tried now and then): from here
+    on a voice on the mic may as well be the remote side out of the speakers.
+    Or it is back after that, and the stretch without it goes into sys_gaps."""
     session = _session
     if session is None:
         return
     with _buf_lock:
         buffered = max(sum(map(len, _mic_buf)), sum(map(len, _sys_buf)))
+    at = round((session.track.origin + buffered) / SAMPLE_RATE, 2)
     with _library.lock:
-        session.meeting["sys_lost_at"] = round(session.track.origin / SAMPLE_RATE
-                                               + buffered / SAMPLE_RATE, 2)
-        _library.save(session.meeting)
+        m = session.meeting
+        if not lost and m["sys_lost_at"] is not None:
+            m["sys_gaps"].append([m["sys_lost_at"], at])
+        m["sys_lost_at"] = at if lost else None
+        _library.save(m)
+
+
+def _without_system_audio(m: dict, at: float) -> bool:
+    return (m["sys_lost_at"] is not None and at >= m["sys_lost_at"]
+            or any(a <= at < b for a, b in m["sys_gaps"]))
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
@@ -1842,7 +2109,7 @@ def events():
     def generate():
         try:
             # send initial state on connect
-            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
+            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe),'notices':list(_notices)})}\n\n"
             while True:
                 try:
                     event = q.get(timeout=25)
@@ -1920,7 +2187,7 @@ def route_start():
     global _recording, _paused, _swift_proc, _mic_stream, _language, _backend
     global _chunk_worker_thread, _transcribe_consumer_thread, _local_worker
     global _sys_capture_thread, _mic_gate_deadline, _mix_gain_sys, _mix_gain_mic, _session
-    global _session_key
+    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap, _sys_owed, _sys_short
 
     data = request.json or {}
     language = data.get("language", "auto")
@@ -1943,12 +2210,14 @@ def route_start():
 
     with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
         last = _session if not _recording else None
-    if last and (last.meeting["language"], last.meeting["backend"]) != (language, backend):
+    if last and ((last.meeting["language"], last.meeting["backend"]) != (language, backend)
+                 or backend == "local" and last.meeting["model"] != alias):
         # Its last chunks need the old language and model: let them finish
         # before both change. With the same settings there is no need to wait.
+        # (Same language, other model: a better one has just been downloaded.)
         last.wait_drained()
 
-    with _lifecycle_lock:
+    with _model_lock if backend == "local" else nullcontext(), _lifecycle_lock:
         if _recording:
             return jsonify({"ok": False, "error": "已經在錄音中"})
 
@@ -1969,8 +2238,11 @@ def route_start():
         _mix_gain_mic = 1.0
         _translate_ctx.clear()
         with _buf_lock:
+            _sys_audio = None       # whatever is left of the last one's capture is not for these buffers
             _sys_buf.clear()
             _mic_buf.clear()
+            _mic_end, _mic_gap = None, False
+            _sys_owed = _sys_short = 0
 
         # The last recording may still have chunks waiting. They stay in the
         # queue: each one knows its meeting.
@@ -1996,30 +2268,27 @@ def route_start():
         # /start. Roll the half-started state back so _recording doesn't stay
         # True and wedge every future /start on "Already recording".
         try:
-            _mic_stream = sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype=np.float32,
-                callback=_mic_cb, blocksize=int(SAMPLE_RATE * 0.1),
-            )
-            _mic_stream.start()
+            with _devices():
+                _refresh_devices()
+                _mic_stream = _open_mic(_mic_cb)
         except Exception as e:
-            if _mic_stream:
-                try: _mic_stream.close()
-                except Exception: pass
-                _mic_stream = None
             _recording = False
             _broadcast("state", {"recording": False, "paused": False})
             log.exception("mic stream failed to start")
             _set_status("無法使用麥克風")
-            return jsonify({"ok": False, "error": f"無法使用麥克風，請確認系統設定中已允許 Meeting Transcriber 使用麥克風。（{e}）"})
+            return jsonify({"ok": False, "error": f"無法使用麥克風。請確認有接上麥克風，而且系統設定中已允許 Meeting Transcriber 使用。（{e}）"})
 
         session = _session = _begin_session(language, backend)
+        _mic_thread = threading.Thread(target=_mic_supervisor, args=(session.stop, _mic_stream), daemon=True)
+        _mic_thread.start()
 
         # System audio runs under a supervisor thread that re-spawns the Swift
         # capture if macOS stops the ScreenCaptureKit stream mid-recording
         # (the monthly re-confirm / system stop). A transient drop self-heals
         # in ~1s instead of silently losing the rest of the meeting; only a
         # persistent failure (e.g. permission revoked) falls back to mic-only.
-        _sys_capture_thread = threading.Thread(target=_sys_capture_supervisor, daemon=True)
+        _sys_audio = SysAudio(session.stop, sys_perm)
+        _sys_capture_thread = threading.Thread(target=_sys_capture_supervisor, args=(_sys_audio,), daemon=True)
         _sys_capture_thread.start()
 
         _broadcast("state", {"recording": True, "paused": False})
@@ -2065,9 +2334,11 @@ def route_pause():
     which watches `_paused` — no separate flush thread, which was the source
     of an earlier race against the chunker.
     """
-    global _paused
+    global _paused, _mic_end
     with _lifecycle_lock:
-        _paused = not _paused
+        with _buf_lock:
+            _paused = not _paused
+            _mic_end = None     # the time in between is not missing from the mic
         paused_now = _paused
         # NOTE: we deliberately do NOT re-arm the mic gate on resume. _sys_ready
         # stays set from the first READY, so mic records immediately on resume.
@@ -2085,11 +2356,13 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
     Called by `_chunk_worker` on pause entry and on session shutdown so
     audio that accumulated below the trigger threshold isn't lost. Voice
     activity gate in `_transcribe` filters out pure-silence flushes."""
+    global _buf_cut
     track = track or RecordingTrack()
     with _buf_lock:
         sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
         _sys_buf.clear()
         _mic_buf.clear()
+        _buf_cut += max(sum(map(len, sys_blocks)), sum(map(len, mic_blocks)))
     track.keep(sys_blocks, mic_blocks, time.time())
     sa = np.concatenate(sys_blocks) if sys_blocks else np.array([], np.float32)
     ma = np.concatenate(mic_blocks) if mic_blocks else np.array([], np.float32)
@@ -2098,36 +2371,41 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
     audio = _mix_buffers(sa, ma)
     if len(audio) > SAMPLE_RATE // 2:
         _queue_chunk(audio, "flush", "flush chunk", time.time() - len(audio) / SAMPLE_RATE,
-                     ChunkInfo(session, offset, ma, sa) if session else None)
+                     ChunkInfo(session, offset, ma, sa, _language, _backend) if session else None)
 
 
 @app.route("/stop", methods=["POST"])
 def route_stop():
-    global _recording, _paused, _swift_proc, _mic_stream
+    global _recording, _paused
     global _chunk_worker_thread
 
     with _lifecycle_lock:
         if not _recording:
             return jsonify({"ok": True})  # idempotent
-        _recording = False
-        _paused = False
         _set_quit_guard(False)
 
         _stop_caffeinate()  # let the Mac sleep again once recording ends
 
-        if _mic_stream:
-            _mic_stream.stop()
-            _mic_stream.close()
-            _mic_stream = None
-        if _swift_proc:
-            _terminate_process(_swift_proc, "coreaudio_tap")
-            _swift_proc = None
-
         chunk_worker = _chunk_worker_thread
         session = _session
-        _chunk_worker_thread = None
+        # The sources first: what they still hold is the end of the last
+        # sentence. Only then does the chunk worker hear that it is over. The
+        # two threads let go of their devices themselves, so that one that
+        # hangs can hold this up for STOP_WAIT at most.
+        if session is not None:
+            session.stop.set()
+        until = time.monotonic() + STOP_WAIT
+        for t in (_mic_thread, _sys_capture_thread):
+            if t is not None:
+                t.join(max(0.0, until - time.monotonic()))
+                if t.is_alive():
+                    log.warning("stop: an audio device is slow to let go, not waiting for it")
+        # In this order, so that at no moment it looks as if nothing were going on.
         if session is not None:
             _finishing.add(session.meeting["id"])
+        _recording = False
+        _paused = False
+        _chunk_worker_thread = None
 
         # Its final flush needs a moment. Waited for in here, so that the next
         # /start can't clear the buffers it is reading.
@@ -2187,6 +2465,8 @@ def route_upload():
     with _library.lock:
         _uploading.add(meeting["id"])
         _view.append(meeting)
+    if not _recording:
+        _notice("audio_lost", False)
     _broadcast_meeting(meeting)
 
     def _on_lines(lines: list[dict]):
@@ -2261,6 +2541,7 @@ def _keep_upload(meeting: dict, wav: str) -> str:
         os.replace(dest + ".part", dest)   # audio.wav is never half a file
     except OSError as e:
         log.warning("upload's audio not kept: %s", e)
+        _notice("audio_lost", True)
         return wav if os.path.exists(wav) else dest + ".part"
     with _library.lock:
         meeting["audio"] = {"file": meeting_audio.WAV, "channels": 1,
@@ -2376,9 +2657,12 @@ def route_language():
     lang = (request.json or {}).get("language", "auto")
     if lang not in ("auto", "zh", "en"):
         return jsonify({"ok": False, "error": "bad language"})
-    if _recording and _backend == "local" and lang != _language:
-        return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
-    _language = lang
+    # A /stop under way is still cutting its last chunk, which takes note of
+    # the language it was spoken in (ChunkInfo).
+    with _lifecycle_lock:
+        if _recording and _backend == "local" and lang != _language:
+            return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
+        _language = lang
     _save_setting("language", lang)
     return jsonify({"ok": True, "language": lang})
 
@@ -2507,8 +2791,8 @@ def route_debug():
         sys_samples = sum(len(x) for x in _sys_buf)
     devices = []
     try:
-        import sounddevice as _sd
-        devices = [str(d) for d in _sd.query_devices()]
+        with _devices():
+            devices = [str(d) for d in sd.query_devices()]
     except Exception as e:
         devices = [str(e)]
     return jsonify({
@@ -2545,6 +2829,17 @@ def _no_such_meeting(_):
     return jsonify({"ok": False, "error": "找不到這場會議"}), 404
 
 
+@app.errorhandler(meetings.MeetingDamaged)
+def _damaged_meeting(_):
+    return jsonify({"ok": False, "error": "這場會議的檔案損壞，讀不出內容"}), 409
+
+
+@app.errorhandler(meetings.NotSaved)
+def _not_saved(e):
+    log.warning("change not saved: %s", e)
+    return jsonify({"ok": False, "error": "存不進磁碟，可能是空間不夠"}), 507
+
+
 @app.route("/meetings")
 def route_meetings():
     return jsonify({"ok": True, "meetings": [_meeting_summary(s) for s in _library.list()]})
@@ -2566,10 +2861,10 @@ def route_meeting(mid):
 
 @app.route("/meetings/<mid>", methods=["PATCH"])
 def route_meeting_rename(mid):
-    """An empty title goes back to the default one."""
+    """An empty title goes back to the one from the calendar, or the default."""
     title = str((request.get_json(silent=True) or {}).get("title", "")).strip()
     with _library.edit(mid) as m:
-        m["title"] = title or meetings.default_title(m)
+        m["title"] = title or m["event_title"] or meetings.default_title(m)
     _broadcast_meeting(m)
     return jsonify({"ok": True, "meeting": _meeting_summary(m)})
 
@@ -2604,11 +2899,24 @@ def _busy(mid: str):
 
 @app.route("/meetings/<mid>/lines/<int:index>", methods=["PATCH"])
 def route_meeting_line(mid, index):
-    with _library.edit(mid) as m:
-        if index >= len(m["lines"]):
+    """Change "text" and/or "tr" of a line. "was" is the line as the caller
+    knows it, {"text", "tr", "start"} or some of these: if it reads differently
+    by now (transcribed again meanwhile), nothing is written and the answer is
+    409. Without "was" the caller vouches for the index, and the last one wins."""
+    data = request.get_json(silent=True) or {}
+    was = data.get("was")
+    if was is not None and not (isinstance(was, dict) and was and set(was) <= {"text", "tr", "start"}):
+        return jsonify({"ok": False, "error": "bad was"}), 400
+    with _library.lock:
+        lines = _library.get(mid)["lines"]
+        line = lines[index] if index < len(lines) else None
+        if was is not None and (line is None or any(line[k] != v for k, v in was.items())):
+            return jsonify({"ok": False, "error": "這一句的內容已經換過，沒有改到"}), 409
+        if line is None:
             return jsonify({"ok": False, "error": "index out of range"}), 404
-        line = m["lines"][index]
-        _edit_line(line, request.get_json(silent=True) or {})
+        with _library.edit(mid) as m:
+            line = m["lines"][index]
+            _edit_line(line, data)
     return jsonify({"ok": True, "line": line})
 
 
@@ -2635,22 +2943,51 @@ def route_meeting_calendar(mid):
 
 @app.route("/calendar/access", methods=["POST"])
 def route_calendar_access():
-    """Have macOS ask the user. Answers when the user has."""
+    """Have macOS ask the user. Answers when the user has. Access given in the
+    export menu names the meetings too, unless that was turned off."""
     import calendar_events
-    return jsonify({"ok": True, "state": calendar_events.ask()})
+    state = calendar_events.ask()
+    if state == "granted" and not load_calendar():
+        save_calendar("on")
+        _name_the_rest()
+    return jsonify({"ok": True, "state": state})
+
+
+@app.route("/calendar", methods=["POST"])
+def route_calendar():
+    """Turn naming by the calendar "on" or "off". Turning it on has macOS ask
+    if needed, and stays as it was unless the user allows it."""
+    value = (request.get_json(silent=True) or {}).get("calendar")
+    if value not in ("on", "off"):
+        return jsonify({"ok": False, "error": "bad value"}), 400
+    state = ""
+    if value == "on":
+        import calendar_events
+        state = calendar_events.ask()
+    if value == "off" or state == "granted":
+        save_calendar(value)
+        _name_the_rest()
+    return jsonify({"ok": True, "calendar": load_calendar(), "state": state})
 
 
 def _export_name(m: dict, fmt: str) -> str:
-    return re.sub(r'[/:\\\x00-\x1f]+', "-", m["title"]).strip(" .-")[:80] + f".{fmt}"
+    def usable(title):
+        return re.sub(r'[/:\\\x00-\x1f]+', "-", title).strip(" .-")[:80]
+
+    en = load_look()["lang"] == "en"
+    # Of "..." nothing is left, and ".md" would be a hidden file.
+    return (usable(_title(m, en)) or usable(_title({**m, "title": meetings.default_title(m)}, en))) + f".{fmt}"
 
 
 @app.route("/meetings/<mid>/audio")
 def route_meeting_audio(mid):
     """The recording, with Range support: <audio> in WKWebView asks for the
-    first two bytes to see whether it can seek, and won't play otherwise."""
-    m = _library.get(mid)
+    first two bytes to see whether it can seek, and won't play otherwise.
+    ?file= is the one the caller has begun with. After the conversion the same
+    ranges are other bytes, so that one is gone then, not replaced unnoticed."""
+    m = _library.look(mid)
     path = meeting_audio.path_of(_library, m)
-    if path is None:
+    if path is None or request.args.get("file", os.path.basename(path)) != os.path.basename(path):
         return jsonify({"ok": False, "error": "這場會議沒有錄音檔"}), 404
     if _meeting_state(mid) in ("recording", "paused", "finishing"):
         return jsonify({"ok": False, "error": "這場會議還在錄音"}), 409
@@ -2690,7 +3027,7 @@ def route_retranscribe(mid):
     if backend == "cloud" and not key:
         return jsonify({"ok": False, "error": "雲端模式需要 Groq 金鑰，或切換到本機模式。"}), 400
     with _library.lock:
-        m = _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
         if _retranscribe["active"]:
@@ -2714,9 +3051,10 @@ def route_retranscribe_cancel(mid):
 
 @app.route("/meetings/<mid>/versions")
 def route_versions(mid):
-    """Transcripts replaced by a re-transcription, newest first."""
-    _library.get(mid)
-    return jsonify({"ok": True, "versions": _library.versions(mid)})
+    """Transcripts replaced by a re-transcription or by going back to another
+    one, newest first. "current": reads the same as the meeting does now."""
+    now = _library.look(mid)["lines"]
+    return jsonify({"ok": True, "versions": [{**v, "current": v["lines"] == now} for v in _library.versions(mid)]})
 
 
 @app.route("/meetings/<mid>/versions/<vid>/restore", methods=["POST"])
@@ -2724,10 +3062,11 @@ def route_version_restore(mid, vid):
     """Bring an earlier transcript back. The current one becomes a version, so
     this can be undone the same way."""
     with _library.lock:
-        _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
-        _swap_lines(mid, lambda: _library.restore_version(mid, vid))
+        fields = meeting_audio.rebuilt(_library, m)
+        _swap_lines(mid, lambda: _library.restore_version(mid, vid, **fields))
         m = _library.snapshot(mid)
     _broadcast_meeting(m)
     return jsonify({"ok": True, "meeting": {**_meeting_summary(m), "lines": m["lines"]}})
@@ -2781,7 +3120,20 @@ def route_export_format():
 
 # ─── Audio threads ────────────────────────────────────────────────────────────
 
-_sys_aligns = 0  # times _align_sys_buf padded; see _chunk_worker
+# Times either stream was filled up with silence; see _cut_chunks.
+_sys_aligns = _mic_aligns = 0
+# Samples by which chunks went beyond what the capture had delivered. When it
+# mends itself (DROP), it sends silence for all the time it was away, and this
+# much of that has been counted already. Guarded by _buf_lock.
+_sys_owed = 0
+_sys_short = 0      # the same, when it was too early to say whether it is away
+_sys_last = 0.0     # monotonic time of the capture's latest data
+
+
+def _sys_away() -> bool:
+    """Has the capture broken off? No two devices keep the same time, so being
+    a little behind means nothing. Caller holds _buf_lock."""
+    return time.monotonic() - _sys_last > STREAM_JITTER / SAMPLE_RATE
 
 
 def _align_sys_buf(incoming: int) -> None:
@@ -2789,79 +3141,220 @@ def _align_sys_buf(incoming: int) -> None:
     silence, so its audio lines up with the mic in the mix and the missing
     stretch isn't read as the remote side having stopped talking. Caller holds
     _buf_lock."""
-    global _sys_aligns
-    gap = sum(map(len, _mic_buf)) - sum(map(len, _sys_buf)) - incoming
+    global _sys_aligns, _sys_owed, _sys_short
+    _sys_owed = _sys_short = 0      # a new one doesn't send what the last one missed
+    mic = sum(map(len, _mic_buf))
+    if _mic_end and time.monotonic() - _mic_end[1] > 0.5:
+        mic = max(mic, _mic_due() - _buf_cut)   # it is away too, and not filled up yet
+    gap = mic - sum(map(len, _sys_buf)) - incoming
     if gap > SAMPLE_RATE // 5:  # smaller is callback timing, not a late start
         _sys_buf.append(np.zeros(gap, np.float32))
         _sys_aligns += 1
 
 
-def _read_sys_stdout(proc):
-    """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
-    until EOF (proc died / was killed), we stop recording, OR we enter pause.
-    Returns either way — the supervisor decides whether that was a stop, a
-    pause (release the tap), or a drop to reconnect.
+def _mic_due() -> int:
+    """How far the mic's audio would reach by now, had it gone on. Caller holds
+    _buf_lock."""
+    sample, at = _mic_end
+    return sample + int((time.monotonic() - at) * SAMPLE_RATE)
+
+
+def _fill_mic(incoming: int = 0) -> None:
+    """The mic was away: silence for that long, so that both streams and the
+    times of the lines stay in step. By the clock and by position, because the
+    chunk worker goes on cutting meanwhile, more than the mic has. Caller holds
+    _buf_lock."""
+    global _mic_aligns, _mic_end
+    here = _buf_cut + sum(map(len, _mic_buf))
+    # Nothing from it at all since the start or the end of a pause: up to
+    # where the other side is.
+    due = _mic_due() if _mic_end else _buf_cut + sum(map(len, _sys_buf))
+    gap = due - incoming - here
+    if gap > 0:
+        _mic_buf.append(np.zeros(gap, np.float32))
+        _mic_aligns += 1
+        here += gap
+    _mic_end = here, time.monotonic()
+
+
+def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
+    """Put bytes from the capture into _sys_buf; returns the odd ones left over.
 
     The pipe is opened unbuffered (bufsize=0), so a single read can return a
-    byte count that isn't a multiple of 4 — splitting a float32 sample across
-    two reads. We carry the trailing odd bytes into the next read so
-    np.frombuffer always gets a 4-byte-aligned buffer (an unaligned buffer
-    raises ValueError, which previously killed this thread silently and
-    stranded the Swift process holding the audio tap)."""
-    global _sys_bands
+    byte count that isn't a multiple of 4, splitting a float32 sample across
+    two reads. The odd bytes go in front of the next read so np.frombuffer
+    always gets a 4-byte-aligned buffer (an unaligned buffer raises ValueError,
+    which previously killed this thread silently and stranded the Swift process
+    holding the audio tap)."""
+    global _sys_bands, _sys_owed, _sys_short, _sys_last
+    usable = len(data) - len(data) % 4
+    if usable:
+        samples = np.frombuffer(data[:usable], dtype=np.float32).copy()
+        with _buf_lock:
+            if watch is _sys_audio:     # not that of a recording since ended
+                if not watch.connected:
+                    _align_sys_buf(len(samples))
+                    watch.connected = True
+                if _sys_away():
+                    _sys_owed += _sys_short
+                _sys_short, _sys_last = 0, time.monotonic()
+                late = min(_sys_owed, len(samples))
+                _sys_owed -= late
+                if late < len(samples):
+                    _sys_buf.append(samples[late:])
+        _sys_bands = _bands(samples)
+        if samples.any():
+            watch.sound()
+    return data[usable:]
+
+
+def _read_sys_stdout(proc, watch: "SysAudio") -> bool:
+    """Pump *proc*'s stdout (float32 PCM from the Swift capture) into _sys_buf
+    until EOF (proc died / was killed), we enter pause, OR it hangs: then the
+    result is True. When the recording ends it is told to finish, and what it
+    still has is read. The supervisor decides whether the end was a stop, a
+    pause (release the tap), or a drop to reconnect."""
     chunk = int(SAMPLE_RATE * 0.1) * 4  # 100ms of float32
-    carry = b""
-    tick = 0
-    while _recording and not _paused and proc.poll() is None:
-        try:
-            data = proc.stdout.read(chunk)
-        except Exception:
-            break
+    carry, give_up = b"", None
+    watch.connected, watch.alive = False, time.monotonic()
+    pipe = select.poll()
+    pipe.register(proc.stdout, select.POLLIN)
+    while not _paused:
+        now = time.monotonic()
+        if watch.stop.is_set():
+            if give_up is None:
+                give_up = now + 1
+                proc.terminate()
+            elif now > give_up:
+                break
+        if not pipe.poll(200):
+            if proc.poll() is not None:
+                break
+            if now - watch.alive > (SYS_HANG if watch.settled else SYS_HANG_ASKING):
+                return True
+            continue
+        data = proc.stdout.read(chunk)
         if not data:
             break
-        buf = carry + data
-        usable = len(buf) - (len(buf) % 4)
-        carry = buf[usable:]
-        if usable <= 0:
-            continue
-        samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
-        with _buf_lock:
-            if tick == 0:
-                _align_sys_buf(len(samples))
-            _sys_buf.append(samples)
-        tick += 1
-        _sys_bands = _bands(samples)
+        watch.alive, watch.settled = time.monotonic(), True
+        carry = _add_sys(watch, carry + data)
 
-    # Recover the in-flight pipe tail — the blocking 100ms reads leave up to
-    # ~100ms of remote speech buffered when we exit on /stop. Non-blocking drain.
+    # Recover the in-flight pipe tail when we leave while it still runs.
+    # Non-blocking drain.
     try:
         os.set_blocking(proc.stdout.fileno(), False)
-        rest = proc.stdout.read() or b""
-        buf = carry + rest
-        usable = len(buf) - (len(buf) % 4)
-        if usable > 0:
-            samples = np.frombuffer(buf[:usable], dtype=np.float32).copy()
-            with _buf_lock:
-                _sys_buf.append(samples)
-    except Exception:
+        _add_sys(watch, carry + (proc.stdout.read() or b""))
+    except OSError:
         pass
+    return False
 
 
-_sys_unstable = False  # the capture keeps breaking off; see SYS_DROPS
+class SysAudio:
+    """The other side's audio in one recording: what is known about it, and what
+    the user has been told. Called from the threads that read the capture."""
+
+    def __init__(self, stop: threading.Event, permission: str = "authorized"):
+        self.stop = stop
+        self.settled = permission == "authorized"   # not waiting for an answer from the user
+        self.alive = 0.0            # when the helper last gave a sign of life
+        self.connected = False      # this capture's audio is lined up with the mic
+        self._lock = threading.Lock()
+        self._denied = permission == "denied"   # /start said so, and no sound since
+        self._heard = False         # any sound at all
+        self._silent = False        # said: something plays, but only zeros come in
+        self._unstable = False      # said: it keeps breaking off
+        self._lost = False          # said: only the mic is recorded
+        self._drops: list[float] = []   # when audio that had started broke off
+        self._reminded = 0.0
+
+    def _all_clear(self):
+        # Without the permission a capture runs all the same, and delivers
+        # zeros: that it runs is no reason to take the warning back.
+        if not (self._denied or self._unstable or self._lost):
+            _broadcast("sys_audio", {"ok": True})
+
+    def ready(self, proc):
+        """A capture has started."""
+        with self._lock:
+            if self._lost:
+                self._lost = False
+                _note_system_audio(lost=False)
+            self._all_clear()
+            if self._unstable:
+                self._steady_later(proc)
+
+    def sound(self):
+        if self._heard and not (self._denied or self._silent):
+            return      # nearly always
+        with self._lock:
+            self._heard = True
+            if self._denied:
+                self._denied = False
+                self._all_clear()
+            self._take_back_silent()
+
+    def only_zeros(self, seconds: int):
+        """For so long, while some program was playing."""
+        with self._lock:
+            if self._silent or self._denied or self._lost or self.stop.is_set():
+                return      # said already, one way or another
+            if seconds >= (SYS_SILENT_LATER if self._heard else SYS_SILENT):
+                self._silent = True
+                _notice("sys_silent", True)
+
+    def _take_back_silent(self):
+        if self._silent:
+            self._silent = False
+            _notice("sys_silent", False)
+
+    def dropped(self, proc=None):
+        """Running audio broke off. *proc*: the helper that is mending it
+        itself; None when it has ended."""
+        now = time.monotonic()
+        with self._lock:
+            self._drops = [t for t in self._drops if now - t < SYS_DROP_WINDOW] + [now]
+            if len(self._drops) >= SYS_DROPS and (not self._unstable or now - self._reminded >= SYS_REMIND):
+                self._unstable, self._reminded = True, now
+                _broadcast("sys_audio", {"ok": False, "why": "unstable", "msg": "system audio keeps stopping"})
+            if proc is not None and self._unstable:
+                self._steady_later(proc)
+
+    def _steady_later(self, proc):
+        t = threading.Timer(SYS_STEADY, self._steady, args=(proc,))
+        t.daemon = True
+        t.start()
+
+    def _steady(self, proc):
+        """If that capture still runs and nothing broke since, all is well again."""
+        with self._lock:
+            if (self._unstable and not self.stop.is_set() and proc is _swift_proc and proc.poll() is None
+                    and time.monotonic() - self._drops[-1] >= SYS_STEADY):
+                self._unstable = False
+                log.info("system audio: steady again")
+                self._all_clear()
+
+    def lost(self, msg: str, for_good: bool = True):
+        """Nothing is being recorded of the other side. *for_good*: it doesn't
+        look as if that will change soon."""
+        with self._lock:
+            if self._lost:
+                return
+            _broadcast("sys_audio", {"ok": False, "msg": msg})
+            if for_good:
+                self._lost = True
+                _sys_ready.set()    # don't keep withholding the mic
+                _note_system_audio(lost=True)
+                _set_status("⚠ 錄不到電腦的聲音，目前只錄麥克風。")
+
+    def over(self):
+        with self._lock:
+            self._take_back_silent()
 
 
-def _sys_steady(proc):
-    """SYS_STEADY after a start: if that capture still runs, all is well again."""
-    global _sys_unstable
-    if _sys_unstable and _recording and proc is _swift_proc and proc.poll() is None:
-        _sys_unstable = False
-        log.info("system audio: steady again")
-        _broadcast("sys_audio", {"ok": True})
-
-
-def _watch_sys_stderr(proc, ready: threading.Event, said: list):
+def _watch_sys_stderr(proc, ready: threading.Event, said: list, watch: SysAudio):
     """Watch *proc*'s stderr; what it said about itself goes into *said*, for
-    the log. NOTE → the log, right away. READY → flag success + recording status. ERROR
+    the log. NOTE → the log, right away. READY → flag success + recording status.
+    DROP, SILENT → see SysAudio.dropped, only_zeros. ERROR
     (ScreenCaptureKit's didStopWithError, or a start failure) → kill the proc
     so the stdout reader unblocks and the supervisor can reconnect (the Swift
     side leaves the process alive but the stream dead after didStopWithError)."""
@@ -2875,16 +3368,19 @@ def _watch_sys_stderr(proc, ready: threading.Event, said: list):
         line = raw.decode(errors="replace").strip()
         if not line:
             continue
+        watch.alive = time.monotonic()
         if line == "READY":
             ready.set()
             _sys_ready.set()  # opens the mic-buffer gate (aligned start)
             _set_status("錄音中…")
-            if _sys_unstable:
-                t = threading.Timer(SYS_STEADY, _sys_steady, args=(proc,))
-                t.daemon = True
-                t.start()
-            else:
-                _broadcast("sys_audio", {"ok": True})
+            watch.ready(proc)
+            continue
+        if line.startswith("DROP:"):
+            watch.dropped(proc)
+            continue
+        if line.startswith("SILENT "):
+            log.info("system audio: only zeros for %s s while something plays", line[7:20])
+            watch.only_zeros(int(line[7:]))
             continue
         if line.startswith("NOTE:"):
             log.info("system audio: %s", line[5:300])
@@ -2915,89 +3411,276 @@ def _system_audio_permission() -> str:
     return out if out in ("authorized", "denied", "unknown") else "unknown"
 
 
-def _sys_capture_supervisor():
+def _sys_wait(stop: threading.Event, seconds: float):
+    """Until then, or until the recording ends or is paused: after a pause the
+    capture starts at once, whatever this was waiting for."""
+    until = time.monotonic() + seconds
+    while not _paused and time.monotonic() < until and not stop.wait(0.1):
+        pass
+
+
+def _sys_capture_supervisor(watch: SysAudio):
     """Own system-audio capture for the whole session and auto-reconnect on a
     mid-recording stream stop.
 
-    macOS can stop an in-flight ScreenCaptureKit stream (the monthly
-    screen-recording re-confirm, display sleep, or a system stop). Previously
-    that ended capture for the rest of the session — the remote side of the
-    meeting was silently lost. Here we re-spawn the Swift binary and resume,
-    with backoff, so a transient stop self-heals. A run that never reaches
-    READY is treated as a hard failure (permission likely missing) and we give
-    up after MAX_SYS_RECONNECT tries rather than retry-storming.
+    macOS can stop an in-flight capture (a device change, display sleep, or a
+    system stop), and the helper can hang. Previously that ended capture for
+    the rest of the session: the remote side of the meeting was silently lost.
+    Here we re-spawn the Swift binary and resume, with backoff, so a transient
+    stop self-heals. A run that never reaches READY is a failure (permission
+    likely missing): after MAX_SYS_RECONNECT of those in a row the user is told
+    that only the mic is recorded, and it is tried only now and then.
 
-    A capture that does start but breaks off every few seconds never gives up:
-    half of the other side is better than none. But the transcript turns to
-    nonsense (Whisper guesses at half sentences), so the user is told."""
-    global _swift_proc, _sys_unstable
+    A capture that does start but breaks off every few seconds goes on being
+    started at once: half of the other side is better than none. But the
+    transcript turns to nonsense (Whisper guesses at half sentences), so the
+    user is told.
+
+    Whichever way this ends, no helper is left behind: each is ended here, by
+    the thread that started it."""
+    global _swift_proc
+    stop = watch.stop
     fails = 0  # consecutive (re)connects that never started capturing
-    drops: list[float] = []  # when captures that had started broke off
-    reminded = 0.0
-    _sys_unstable = False
-    while _recording:
-        # Paused: don't hold a capture process. ScreenCaptureKit + replayd
-        # burn CPU for as long as the tap is open, so a "pause and walk away"
-        # shouldn't keep them spinning. We re-spawn on resume.
+    while not stop.is_set():
+        # Paused: don't hold a capture process. The tap burns CPU for as long
+        # as it is open, so a "pause and walk away" shouldn't keep it spinning.
+        # We re-spawn on resume.
         if _paused:
-            time.sleep(0.2)
+            fails = 0
+            stop.wait(0.2)
             continue
+        ready, said, began, hung = threading.Event(), [], time.monotonic(), False
         try:
             proc = subprocess.Popen(
                 [BINARY], stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
             )
         except Exception as e:
-            _sys_ready.set()  # mic-only fallback: open the mic gate immediately
-            _note_system_audio_lost()
-            _broadcast("sys_audio", {"ok": False, "msg": f"spawn failed: {e}"})
-            _set_status("⚠ 無法錄製電腦的聲音，目前只錄麥克風。")
-            return
-        _swift_proc = proc
-        ready, said, began = threading.Event(), [], time.monotonic()
-        watcher = threading.Thread(target=_watch_sys_stderr, args=(proc, ready, said), daemon=True)
-        watcher.start()
+            log.warning("system audio: could not start the capture: %s", e)
+            watch.lost(f"spawn failed: {e}")
+            _sys_wait(stop, SYS_RETRY)
+            continue
+        ended = None
+        try:
+            _swift_proc = proc
+            watcher = threading.Thread(target=_watch_sys_stderr, args=(proc, ready, said, watch), daemon=True)
+            watcher.start()
+            hung = _read_sys_stdout(proc, watch)  # blocks until the stream ends, we stop, or we pause
+            ended = proc.poll()  # None: still running, and we are the ones to end it
+        except Exception:
+            log.exception("system audio: reading the capture failed")
+        finally:
+            _terminate_process(proc, "coreaudio_tap")
+            proc.stdout.close()
+            if _swift_proc is proc:
+                _swift_proc = None
 
-        _read_sys_stdout(proc)  # blocks until the stream ends, we stop, or we pause
-
-        if not _recording:
-            return  # normal /stop teardown — /stop already terminated the proc
-        ended = proc.poll()  # None: still running, and we are the ones to end it
-        _terminate_process(proc, "coreaudio_tap")
-        _swift_proc = None
-
-        if _paused:
-            # Released for a pause, not a failure. Loop back; the pause branch
-            # above idles until resume, then re-spawns. Don't touch `fails`.
+        if stop.is_set() or _paused:
+            # The end, or released for a pause: not a failure. The top of the
+            # loop knows what to do.
             continue
 
-        now = time.monotonic()
+        ran = time.monotonic() - began
         watcher.join(timeout=0.5)
-        log.warning("system audio: capture ended after %.1f s, started=%s exit=%s %s",
-                    now - began, ready.is_set(), proc.returncode if ended is None else ended,
-                    " | ".join(said))
-        fails = 0 if ready.is_set() else fails + 1
+        log.warning("system audio: capture %s after %.1f s, started=%s exit=%s %s",
+                    "hung" if hung else "ended", ran, ready.is_set(),
+                    proc.returncode if ended is None else ended, " | ".join(said))
+        # One that hangs again soon after it started is as good as one that
+        # never did.
+        fails = 0 if ready.is_set() and not (hung and ran < SYS_HANG + SYS_STEADY) else fails + 1
         if fails > MAX_SYS_RECONNECT:
-            _sys_ready.set()  # give up on system audio → don't keep withholding mic
-            _note_system_audio_lost()
-            _broadcast("sys_audio", {"ok": False, "msg": "system audio stopped"})
-            _set_status("⚠ 錄不到電腦的聲音，目前只錄麥克風。")
-            return
+            watch.lost("system audio stopped")
+            _sys_wait(stop, SYS_RETRY)
+            continue
         # A transient stream stop self-heals on the next spawn (usually < 1s).
         # Don't raise the banner for that: it flashes and vanishes, which only
         # alarms the user. Use the low-key status line; the banner is for
         # giving up (above) and for a capture that keeps breaking off.
         _set_status("電腦音訊短暫中斷，重新連線中…")
         if fails:
-            time.sleep(min(2 ** fails, 8))
+            if hung and fails > 1:      # that alone took SYS_HANG each time
+                watch.lost("system audio hangs", for_good=False)
+            _sys_wait(stop, min(2 ** fails, 8))
             continue
-        drops = [t for t in drops if now - t < SYS_DROP_WINDOW] + [now]
-        if len(drops) >= SYS_DROPS and (not _sys_unstable or now - reminded >= SYS_REMIND):
-            _sys_unstable, reminded = True, now
-            _broadcast("sys_audio", {"ok": False, "why": "unstable", "msg": "system audio keeps stopping"})
+        watch.dropped()
         # At once: every moment here is lost speech. Only one that broke off
         # right after starting gets a pause, not to spin.
-        if now - began < 1:
-            time.sleep(1)
+        if ran < 1:
+            _sys_wait(stop, 1)
+    watch.over()
+
+
+# ── The microphone's device ──
+
+@contextmanager
+def _devices():
+    """Hold this while opening, closing or listing audio devices. A call into
+    Core Audio can hang on a device that has just gone; others then get an
+    error instead of hanging with it."""
+    if not _device_lock.acquire(timeout=STOP_WAIT):
+        raise RuntimeError("the audio devices are not answering")
+    try:
+        yield
+    finally:
+        _device_lock.release()
+
+
+def _refresh_devices():
+    """PortAudio lists the devices once, when it starts. For headphones that
+    came or went since, and for the default input of now, it has to start
+    again. That would pull the ground from under any open stream: not done
+    while the recording's is open, and the preview of the settings is closed.
+    Caller holds _devices()."""
+    if _mic_stream is not None:
+        return
+    _close_mic_test()
+    try:
+        while sd._initialized:
+            sd._terminate()
+        sd._initialize()
+    except Exception:
+        log.exception("could not list the audio devices again")
+
+
+def _open_mic(callback):
+    """The default input, started. Whatever rate and channels the device has,
+    PortAudio makes 16 kHz mono of it. Caller holds _devices()."""
+    stream = sd.InputStream(
+        samplerate=SAMPLE_RATE, channels=1, dtype=np.float32,
+        callback=callback, blocksize=int(SAMPLE_RATE * 0.1),
+    )
+    try:
+        stream.start()
+    except Exception:
+        stream.close()
+        raise
+    return stream
+
+
+def _start_mic_test():
+    """Open a mic stream so the user can see live waveform feedback. Triggers
+    macOS' mic permission prompt the first time. Audio is NOT recorded: the
+    callback only broadcasts level events."""
+    global _mic_test_stream
+    if _mic_test_stream is not None:
+        return {"ok": True, "already_running": True}
+    try:
+        with _devices():
+            _refresh_devices()
+            _mic_test_stream = _open_mic(_mic_test_cb)
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _close_mic_test():
+    """Caller holds _devices()."""
+    global _mic_test_stream
+    stream, _mic_test_stream = _mic_test_stream, None
+    if stream is not None:
+        try:
+            stream.stop()
+        except Exception:
+            pass
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _mic_supervisor(stop: threading.Event, stream):
+    """Own the recording's microphone from when /start has opened it (*stream*).
+    A device that goes away (headphones out of reach, or out of battery) just
+    stops calling back: open the default input of now, and fill the time in
+    between with silence. Closes it when the recording ends, and only its own: when a
+    device hangs, that can be after the next recording has opened another."""
+    beat, quiet, tries, told, last = _mic_beat, 0.0, 0, False, time.monotonic()
+    try:
+        while not stop.wait(MIC_TICK):
+            # When this thread was held up, so were the callbacks: that says
+            # nothing about the device, and counts as two ticks at most.
+            now = time.monotonic()
+            passed, last = min(now - last, 2 * MIC_TICK), now
+            if _mic_beat != beat:
+                if tries:
+                    log.info("microphone: back after %d attempts", tries)
+                beat, quiet, tries = _mic_beat, 0.0, 0
+                if told:
+                    told = False
+                    _notice("mic_lost", False)
+                continue
+            quiet += passed
+            if tries:
+                _mic_away()
+            if quiet < min(MIC_QUIET * 2 ** min(tries, 5), MIC_RETRY):
+                continue
+            if not tries:
+                log.warning("microphone: nothing from it for %.1f s, opening the default one", quiet)
+                _mic_away()
+            elif not told:      # a new one is open, and as quiet
+                told = True
+                _notice("mic_lost", True)
+            quiet, tries = 0.0, tries + 1
+            stream, opened = _reopen_mic(stop, stream)
+            if not opened and not told and not stop.is_set():
+                told = True
+                _notice("mic_lost", True)
+            last = time.monotonic()
+    finally:
+        if told:
+            _notice("mic_lost", False)
+        try:
+            with _devices():
+                _close_mic(stream, drain=not tries)     # one that is away has nothing, and may hang
+        except RuntimeError as e:
+            log.warning("microphone: %s", e)
+
+
+def _mic_away():
+    """Keep the mic's side of the recording going, with silence."""
+    global _mic_gap
+    with _buf_lock:
+        _mic_gap = True
+        if not _paused and _mic_gate_open():
+            _fill_mic()
+
+
+def _close_mic(stream, drain: bool = False):
+    """*drain*: let it hand over what it still has. Caller holds _devices()."""
+    global _mic_stream
+    if stream is None:
+        return
+    try:
+        if drain:
+            stream.stop()
+    except Exception as e:
+        log.warning("microphone: did not stop: %s", e)
+    try:
+        stream.close()
+    except Exception as e:
+        log.warning("microphone: did not close: %s", e)
+    if _mic_stream is stream:
+        _mic_stream = None
+
+
+def _reopen_mic(stop: threading.Event, stream):
+    """Put the default input of now in place of *stream*. Returns the stream
+    that is there afterwards, if any, and whether that is a new one."""
+    global _mic_stream
+    try:
+        with _devices():
+            _close_mic(stream)
+            stream = None
+            if stop.is_set():
+                return None, False
+            _refresh_devices()
+            stream = _mic_stream = _open_mic(_mic_cb)
+            if stop.is_set():       # it took so long that the recording is over
+                _close_mic(stream)
+                return None, False
+        return stream, True
+    except Exception as e:
+        log.warning("microphone: could not be opened again: %s", e)
+        return stream, False
 
 
 def _mic_test_cb(indata, frames, time_info, status):
@@ -3007,18 +3690,28 @@ def _mic_test_cb(indata, frames, time_info, status):
     _broadcast("mic_test_level", rms)
 
 
+def _mic_gate_open() -> bool:
+    return _sys_ready.is_set() or time.monotonic() >= _mic_gate_deadline
+
+
 def _mic_cb(indata, frames, time_info, status):
-    global _sys_bands
+    global _sys_bands, _mic_beat, _mic_gap, _mic_end
+    _mic_beat += 1
     # Withhold mic until system audio is READY so mic[0] and sys[0] share a
     # wall-clock start (the ScreenCaptureKit warmup made the mic lead system by
     # ~1s, and _mix_buffers overlays by index — a constant skew that smeared
     # overlapping speech). After MIC_GATE_GRACE we record anyway: mic-only
     # fallback (sys permission denied) or an unusually slow warmup.
-    gate_open = _sys_ready.is_set() or time.monotonic() >= _mic_gate_deadline
-    if not _paused and gate_open:
+    if not _paused and _mic_gate_open():
         samples = indata[:, 0].copy()
         with _buf_lock:
+            if _paused:
+                return      # since a moment ago
+            if _mic_gap:
+                _mic_gap = False
+                _fill_mic(len(samples))
             _mic_buf.append(samples)
+            _mic_end = _buf_cut + sum(map(len, _mic_buf)), time.monotonic()
         mic, sys_ = _bands(samples), _sys_bands
         _sys_bands = (0.0, 0.0, 0.0)    # stays silent if system audio stops
         _broadcast("level", {"bands": [max(a, b) for a, b in zip(mic, sys_)],
@@ -3163,7 +3856,7 @@ def _build_prompt(vocab: str) -> str:
         parts.append(chain)
     if vocab:
         parts.append(vocab)
-    if _language == "zh":
+    if _spoken == "zh":
         parts.append(_BILINGUAL_PROMPT)
     prompt = " ".join(parts).strip()
     if len(prompt) > PROMPT_MAX_CHARS:
@@ -3594,6 +4287,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
     rather than spawning per-chunk threads — the consumer thread drains the
     queue serially. Also puts the audio on disk as it comes in (track.keep).
     """
+    global _buf_cut, _sys_owed, _sys_short
     overlap_samples = int(SAMPLE_RATE * OVERLAP)
     _prompt_chain.clear()
     last_pause_state = False
@@ -3620,7 +4314,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
         # front of the buffers.
         with _buf_lock:
             sys_blocks, mic_blocks = list(_sys_buf), list(_mic_buf)
-            aligns = _sys_aligns
+            aligns = _sys_aligns, _mic_aligns
         now = time.time()
         track.keep(sys_blocks, mic_blocks, now)
         # The longer stream: when system audio stops for good it can leave a
@@ -3671,16 +4365,27 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
         with _buf_lock:
             # A stalled stream gives up only what it had: anything it received
             # since the snapshot is new. Unless it reconnected meanwhile and
-            # was padded up to the mic, including the part removed here.
-            padded = _sys_aligns != aligns
-            _drop_front(_sys_buf, used if padded else min(used, len(sa)))
-            _drop_front(_mic_buf, min(used, len(ma)))
+            # was filled up to the other, including the part removed here.
+            # A capture that is away sends all of the time later: its side is
+            # cut in full, and what isn't there yet is taken off that.
+            have = sum(map(len, _sys_buf))
+            if _sys_aligns != aligns[0]:
+                _drop_front(_sys_buf, used)
+                _sys_owed = _sys_short = 0
+            elif _sys_away():
+                _drop_front(_sys_buf, used)
+                _sys_owed += max(0, used - have)
+            else:       # its clock is a little slow, and it never sends that; or it has just broken off
+                _sys_short += max(0, used - have)
+                _drop_front(_sys_buf, min(used, len(sa)))
+            _drop_front(_mic_buf, used if _mic_aligns != aligns[1] else min(used, len(ma)))
+            _buf_cut += used
         offset = track.origin / SAMPLE_RATE
         track.advance(used)
 
         n = len(mixed)
         _queue_chunk(mixed, reason, "chunk", started,
-                     ChunkInfo(session, offset, ma[:n], sa[:n]) if session else None)
+                     ChunkInfo(session, offset, ma[:n], sa[:n], _language, _backend) if session else None)
         _broadcast("queue", _transcribe_queue.qsize())
 
 
@@ -3914,16 +4619,23 @@ def _hear(info: Optional[ChunkInfo]) -> Optional[speakers.Activity]:
         return None
 
 
+# Language of the chunk being transcribed. Only _transcribe sets it, and only the
+# one consumer thread is ever in there. Not _language: that is for what is being
+# recorded, or for the next recording, while the last chunks still wait.
+_spoken = "zh"
+
+
 def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
                 info: Optional[ChunkInfo] = None):
     """Transcribe *audio*, dispatching to cloud (Groq) or local (whisper.cpp)
-    based on `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
+    as the chunk says, or else `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
     overlap → boundary dedup runs; everything else has no seam). *started* is
     the epoch time of the first sample; a line is stamped with the moment
     speech begins, not with when its transcription happens to run. A chunk
     becomes one line, or several when the speaker changes in it."""
-    global _transcribing
+    global _transcribing, _spoken
 
+    _spoken = info and info.language or _language
     act = _hear(info)
     # Whisper makes text up when there is nothing to transcribe (it can even
     # print its own prompt), so a chunk without speech is never sent.
@@ -3942,9 +4654,8 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
     seconds = len(audio) / SAMPLE_RATE
 
     def _add(text: str, start: float, end: float, source: str = "", **kw):
-        lost = meeting["sys_lost_at"] if meeting else None
-        if lost is not None and offset + start >= lost:
-            source = speakers.UNKNOWN   # see _note_system_audio_lost
+        if meeting and _without_system_audio(meeting, offset + start):
+            source = speakers.UNKNOWN
         _append_line(text, ts=_clock(started + start), start=offset + start, end=offset + end,
                      source=source, meeting=meeting, **kw)
 
@@ -3956,7 +4667,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
     prompt = _build_prompt(vocab)
 
     try:
-        if _backend == "local":
+        if (info and info.backend or _backend) == "local":
             tr = _transcribe_local(audio, prompt)
         else:
             tr = _transcribe_cloud(audio, api_key, prompt)
@@ -3964,7 +4675,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
         # Whether there is anything real in the chunk is judged on all of it,
         # before it is split: a short answer that would look like a stock
         # phrase on its own ("OK.") is fine inside a conversation.
-        text = _drop_hallucinations((tr.text or "").strip(), _language)
+        text = _drop_hallucinations((tr.text or "").strip(), _spoken)
         if text and _is_loop_hallucination(text):
             # The whole chunk is a repetition-loop hallucination (e.g. the
             # classic "…用途,…用途,…用途" on near-silent audio). Drop it entirely
@@ -3983,7 +4694,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
             else:
                 for run in runs:
                     run.text = _NONSPEECH_MARK_RE.sub('', run.text)
-                    if _language == "en":
+                    if _spoken == "en":
                         run.text = _strip_cjk_drift(run.text)
                 runs = [run for run in runs if not _is_boilerplate(run.text.strip())]
             lines = []
@@ -4067,8 +4778,8 @@ def _transcribe_cloud(audio: np.ndarray, api_key: str, prompt: str) -> Transcrip
             wf.writeframes((audio * 32767).astype(np.int16).tobytes())
 
         kwargs: dict = dict(model=load_cloud_model(), response_format="verbose_json")
-        if _language != "auto":
-            kwargs["language"] = _language
+        if _spoken != "auto":
+            kwargs["language"] = _spoken
         if prompt:
             kwargs["prompt"] = prompt
 
@@ -4087,7 +4798,7 @@ def _transcribe_local(audio: np.ndarray, prompt: str) -> Transcript:
     worker = _local_worker
     if worker is None:
         raise RuntimeError("Local worker not started — was /start called with backend=local?")
-    return worker.transcribe(audio, _language, prompt)
+    return worker.transcribe(audio, _spoken, prompt)
 
 
 # ─── Upload (whole-file) transcription ──────────────────────────────────────────
@@ -4225,12 +4936,13 @@ class Cancelled(Exception):
 
 
 def transcribe_file(wav: str, backend: str, api_key: str, language: str, on_lines, on_progress,
-                    piece_seconds: float = UPLOAD_SEGMENT_SECONDS, sys_lost_at: Optional[float] = None,
+                    piece_seconds: float = UPLOAD_SEGMENT_SECONDS, no_sys=lambda at: False,
                     cancelled=lambda: False, on_wait=lambda: None) -> Optional[speakers.SourceLabeler]:
     """Transcribe a whole 16 kHz WAV in pieces, calling on_lines([line, …])
     after each and on_progress(done, total). A stereo file is one of our own
     recordings (mic left, system audio right): its lines get a source, and the
-    returned labeler knows how much remote speech there was."""
+    returned labeler knows how much remote speech there was. *no_sys*(seconds):
+    was the system audio missing there, so that nobody knows who spoke?"""
     total = max(1, int(np.ceil(wav_duration(wav) / piece_seconds)))
     labeler, mixer, prev = None, None, ""
     on_progress(0, total)
@@ -4261,7 +4973,7 @@ def transcribe_file(wav: str, backend: str, api_key: str, language: str, on_line
                                                          int((seg.end + 1) * SAMPLE_RATE / VAD_FRAME) + 1]) > 0]
             lines = _file_lines(tr, offset, language, api_key, act, frames)
             for l in lines:
-                if sys_lost_at is not None and l["start"] >= sys_lost_at:
+                if no_sys(l["start"]):
                     l["source"] = speakers.UNKNOWN
             on_lines(lines)
             prev = " ".join(l["text"] for l in lines)
@@ -4298,27 +5010,46 @@ class StoredMixer:
         return out / peak if peak > 1.0 else out
 
 
+def _worker_wanted() -> bool:
+    """Does a recording need the local worker: one that is running, or one
+    whose last chunks are still being transcribed? Hold _lifecycle_lock: /stop
+    has ended the one a moment before it notes the other."""
+    return _backend == "local" and bool(_recording or _finishing)
+
+
+def _worker_for_file(language: str) -> Optional["LocalWhisperWorker"]:
+    """The worker with the model for *language*, or None while a recording
+    needs it. In one step, or a recording could start between looking and
+    changing the model, and get the wrong one."""
+    with _model_lock:           # no local recording can start while this is held
+        with _lifecycle_lock:
+            if _worker_wanted():
+                return None
+        _, model_path = resolve_local_model(language)
+        if model_path is None:
+            raise RuntimeError("找不到語音模型，請重新安裝 App。")
+        return _ensure_local_worker(model_path)
+
+
 def _transcribe_when_free(audio: np.ndarray, language: str, prompt: str, cancelled, on_wait) -> Transcript:
     """Local transcription for a file. There is one local worker and a live
-    recording comes first: wait while one is running, and if one starts in the
+    recording comes first: wait while it needs it, and if one starts in the
     middle and takes the worker away (another model), do this piece again."""
     while True:
         waited = False
-        while _recording and _backend == "local":
+        while (worker := _worker_for_file(language)) is None:
             if cancelled():
                 raise Cancelled()
             if not waited:
                 on_wait()
                 waited = True
             time.sleep(0.5)
-        _, model_path = resolve_local_model(language)
-        if model_path is None:
-            raise RuntimeError("找不到語音模型，請重新安裝 App。")
         try:
-            return _ensure_local_worker(model_path).transcribe(audio, language, prompt)
+            return worker.transcribe(audio, language, prompt)
         except RuntimeError:
-            if not (_recording and _backend == "local"):
-                raise
+            with _lifecycle_lock:
+                if not _worker_wanted():
+                    raise
 
 
 LINE_SECONDS = CHUNK_DURATION     # a line of a file is at most about this long
@@ -4404,7 +5135,7 @@ def _retranscribe_meeting(mid: str, backend: str, language: str, key: str):
         labeler = transcribe_file(
             wav, backend, key, language, lines.extend,
             lambda done, total: _retranscribe_event(state="running", done=done, total=total),
-            piece_seconds=RETRANSCRIBE_PIECE[backend], sys_lost_at=m["sys_lost_at"],
+            piece_seconds=RETRANSCRIBE_PIECE[backend], no_sys=lambda at: _without_system_audio(m, at),
             cancelled=_retranscribe_cancel.is_set,
             on_wait=lambda: _retranscribe_event(state="waiting"))
         if _retranscribe_cancel.is_set():
@@ -4420,6 +5151,7 @@ def _retranscribe_meeting(mid: str, backend: str, language: str, key: str):
                    "model": resolve_local_model(language)[0] if backend == "local" else CLOUD_MODEL_BATCH}
         if labeler is not None:
             changes["sys_speech"] = round(labeler.sys_speech, 2)
+        changes.update(meeting_audio.rebuilt(_library, m))
         _swap_lines(mid, lambda: _library.replace_lines(mid, lines, **changes))
         _retranscribe_event(active=False, state="done")
     except Cancelled:
@@ -4533,6 +5265,40 @@ UI_LOCALIZATION_EN = {
     "cocoa.menu.paste": "Paste",
     "cocoa.menu.selectAll": "Select All",
 }
+# The question, and the button that goes on instead, for each _unfinished().
+QUIT_WORDS = {
+    "zh": {
+        "unsaved": ("有逐字稿還沒存到磁碟，可能是空間不夠。現在結束 App，沒存到的內容會不見。確定要結束嗎？", "先不結束"),
+        "recording": (UI_LOCALIZATION["global.quitConfirmation"], UI_LOCALIZATION["global.cancel"]),
+        "finishing": ("會議的最後幾句還在轉錄。現在結束 App，那幾句不會出現在逐字稿裡。確定要結束嗎？", "等它轉完"),
+        "uploading": ("匯入的檔案還在轉錄。現在結束 App，只會留下已經轉好的部分。確定要結束嗎？", "繼續轉錄"),
+        "retranscribing": ("還在重新轉錄。現在結束 App，會保留原本的逐字稿，這次重轉的不會留下。確定要結束嗎？", "繼續轉錄"),
+    },
+    "en": {
+        "unsaved": ("Part of a transcript is not on disk yet, perhaps because the disk is full. If you quit now, "
+                    "that part is lost. Quit anyway?", "Don’t quit"),
+        "recording": (UI_LOCALIZATION_EN["global.quitConfirmation"], UI_LOCALIZATION_EN["global.cancel"]),
+        "finishing": ("The last lines of the meeting are still being transcribed. If you quit now, they will be "
+                      "missing from the transcript. Quit anyway?", "Wait for them"),
+        "uploading": ("Your file is still being transcribed. If you quit now, only what is done so far is kept. "
+                      "Quit anyway?", "Keep going"),
+        "retranscribing": ("A meeting is still being transcribed again. If you quit now, it keeps the transcript "
+                           "it has. Quit anyway?", "Keep going"),
+    },
+}
+
+
+class WindowWords(dict):
+    """The window's strings for pywebview. It reads the question it asks before
+    quitting before it tells anyone that the user wants to quit, so that one is
+    worked out as it is read."""
+
+    def __getitem__(self, key):
+        if key in ("global.quitConfirmation", "global.cancel") and (what := _unfinished()):
+            return QUIT_WORDS[load_look()["lang"]][what][key == "global.cancel"]
+        return super().__getitem__(key)
+
+
 # Our own menus.
 MENU_EN = {
     "檢查更新…": "Check for Updates…",
@@ -4565,13 +5331,20 @@ if __name__ == "__main__":
     # function, because spawn always re-executes the main module.
     mp.freeze_support()
 
+    # Before anything is read or written: see claim_data_folder().
+    alone = claim_data_folder()
+    if alone is False:
+        bring_up_other_copy()
+        sys.exit(0)
+
     import webview
 
     setup_logging()
     threading.Thread(target=preload_api_key, daemon=True).start()
-    cleanup_orphan_tempfiles()
-    open_library()
-    reap_orphan_audio_taps()
+    if alone:
+        cleanup_orphan_tempfiles()
+        reap_orphan_audio_taps()
+    open_library(bool(alone))
     _translate_enabled = load_translate()  # restore the toggle from config
     _language = load_language()
 
@@ -4581,6 +5354,7 @@ if __name__ == "__main__":
     # /stop already cleans these up on the happy path — this catches the
     # paths where /stop never fires.
     def _shutdown_cleanup():
+        _library.retry()        # the last chance for what a full disk refused
         _stop_caffeinate()
         if _swift_proc is not None:
             _terminate_process(_swift_proc, "coreaudio_tap", soft_timeout=1.0)
@@ -4690,36 +5464,15 @@ if __name__ == "__main__":
                 return {"ok": False, "granted": False, "error": str(e)}
 
         def start_mic_test(self):
-            """Open a mic stream so the user can see live waveform feedback.
-            Triggers macOS' mic permission prompt the first time. Audio is
-            NOT recorded — the callback only broadcasts level events."""
-            global _mic_test_stream
-            if _mic_test_stream is not None:
-                return {"ok": True, "already_running": True}
-            try:
-                _mic_test_stream = sd.InputStream(
-                    samplerate=SAMPLE_RATE,
-                    channels=1,
-                    dtype=np.float32,
-                    callback=_mic_test_cb,
-                    blocksize=int(SAMPLE_RATE * 0.1),
-                )
-                _mic_test_stream.start()
-                return {"ok": True}
-            except Exception as e:
-                _mic_test_stream = None
-                return {"ok": False, "error": str(e)}
+            return _start_mic_test()
 
         def stop_mic_test(self):
             """Close the onboarding mic-preview stream."""
-            global _mic_test_stream
-            if _mic_test_stream is not None:
-                try:
-                    _mic_test_stream.stop()
-                    _mic_test_stream.close()
-                except Exception:
-                    pass
-                _mic_test_stream = None
+            try:
+                with _devices():
+                    _close_mic_test()
+            except RuntimeError as e:
+                return {"ok": False, "error": str(e)}
             return {"ok": True}
 
         def save_transcript(self):
@@ -4805,6 +5558,10 @@ if __name__ == "__main__":
         mainwindow.dress(window.native, on_away=lambda _away: _which_window())
     window.events.before_show += _dress
 
+    def _words():           # there from here on, and not handed out yet
+        window.localization = WindowWords(window.localization)
+    window.events.initialized += _words
+
     # The bar that floats over the call while recording. It is there exactly
     # while the window is not. All of this runs on the main thread.
     import strip
@@ -4837,6 +5594,8 @@ if __name__ == "__main__":
         AppHelper.callAfter(mainwindow.back)
 
     def _before_quit():
+        _library.retry()
+        _set_quit_guard(bool(_unfinished()))
         if window.confirm_close:
             _front()            # the question belongs to a window one can see
     window.events.closing += _before_quit

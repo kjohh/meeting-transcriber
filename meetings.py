@@ -2,6 +2,7 @@
 
     <user data dir>/meetings/<id>/
         meeting.json            everything about the meeting, including its lines
+        meeting.damaged.json    one that could not be read, set aside when it was replaced
         audio.wav / audio.m4a   the recording (see meeting_audio.py)
         versions/<id>.json      transcripts replaced by a re-transcription
 
@@ -16,6 +17,7 @@ it too, so never take it in an audio callback or while holding app._buf_lock.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -50,7 +52,11 @@ _DEFAULTS: dict[str, Any] = {
     "clock": [],             # [[audio seconds, epoch]] at the start and each resume
     "sys_speech": None,      # seconds of remote speech heard; None = no separate streams
     "sys_lost_at": None,     # audio seconds at which system audio was given up on
+    "sys_gaps": [],          # [from, to]: stretches without it, before it came back
     "audio": None,           # see meeting_audio.py; None = none was ever kept
+    "event": None,           # its calendar entry {title, start, end, people}; {} = none; None = not looked up
+    "event_title": "",       # the title taken from it, to tell it from one the user typed
+    "event_guess": False,    # looked up when the recording had only just started
     "unsaved": False,        # shown on the page and not exported yet (old "draft")
     "lines": [],
 }
@@ -65,6 +71,14 @@ IN_PERSON_MAX_SYS_SPEECH = 1.0
 
 class MeetingNotFound(KeyError):
     pass
+
+
+class MeetingDamaged(ValueError):
+    """The folder is there, but its meeting.json is not, or can't be read."""
+
+
+class NotSaved(OSError):
+    """The change is not on disk, and not in memory either."""
 
 
 def now_iso() -> str:
@@ -92,14 +106,36 @@ def default_title(m: dict) -> str:
     return "會議 " + m["started"].replace("T", " ")[:16]
 
 
+F_BARRIERFSYNC = 85     # <sys/fcntl.h>; not in Python's fcntl
+
+
+def _to_disk(fd: int) -> None:
+    """What is in the file gets to the disk before anything written after it.
+    On macOS fsync() alone doesn't promise that: the drive may reorder. Under
+    1 ms; waiting until it is really there (F_FULLFSYNC) takes 4 to 12."""
+    try:
+        fcntl.fcntl(fd, F_BARRIERFSYNC)
+    except OSError:             # not on every kind of volume
+        os.fsync(fd)
+
+
 def write_json(path: str, data: Any) -> None:
-    """Replace *path* in one step, readable by this user only: a crash leaves
-    either the old file or the new one."""
+    """Replace *path* in one step, readable by this user only: a crash or a
+    power cut leaves either the old file or the new one."""
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            _to_disk(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)      # half a file takes room on a full disk
+        except OSError:
+            pass
+        raise
 
 
 def move_to_trash(path: str) -> None:
@@ -123,7 +159,8 @@ def _normalise(m: Any, mid: str) -> dict:
 
 
 class MeetingStore:
-    def __init__(self, root: str, trash: Callable[[str], None] = move_to_trash) -> None:
+    def __init__(self, root: str, trash: Callable[[str], None] = move_to_trash,
+                 on_unsaved: Callable[[bool], None] = lambda on: None) -> None:
         # Everything this class moves or deletes is <root>/<id>[/<name>], with
         # all three checked, so that a wrong value can't reach other files.
         if not root or not os.path.isabs(root) or not os.path.normpath(root).strip(os.sep):
@@ -133,6 +170,8 @@ class MeetingStore:
         self._trash = trash
         self._live: dict[str, dict] = {}            # meetings this process works on
         self._summaries: dict[str, tuple] = {}      # id → (file stamp, summary)
+        self._unsaved: set[str] = set()             # live ones that are not on disk as they are
+        self._on_unsaved = on_unsaved               # told when there are some, and when there are none left
 
     # ── Files ──
 
@@ -148,11 +187,25 @@ class MeetingStore:
         return os.path.join(self.dir(mid), "meeting.json")
 
     def _read(self, mid: str) -> dict:
+        path = self._file(mid)
         try:
-            with open(self._file(mid), encoding="utf-8") as f:
-                return _normalise(json.load(f), mid)
+            with open(path, encoding="utf-8") as f:
+                m = _normalise(json.load(f), mid)
+            self.summary(m)         # fields of the wrong kind show here
+            return m
         except FileNotFoundError:
+            if self._remains(mid):
+                raise MeetingDamaged(mid) from None
             raise MeetingNotFound(mid) from None
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            raise MeetingDamaged(f"{mid}: {type(e).__name__}") from e
+
+    def _remains(self, mid: str) -> bool:
+        """Without its meeting.json, does the folder hold anything of a meeting?"""
+        try:
+            return any(n == "versions" or n in ("audio.wav", "audio.m4a") for n in os.listdir(self.dir(mid)))
+        except OSError:
+            return False
 
     def ids(self) -> list[str]:
         try:
@@ -174,7 +227,7 @@ class MeetingStore:
 
     def save(self, m: dict) -> None:
         """Write a live meeting. A full disk must not stop a recording, so a
-        failure is logged; the next line tries again."""
+        failure is only noted: see retry()."""
         with self.lock:
             if self._live.get(m["id"]) is not m:   # deleted meanwhile
                 return
@@ -184,17 +237,51 @@ class MeetingStore:
                 write_json(self._file(m["id"]), m)
             except OSError as e:
                 log.warning("meeting save failed: %s", e)
+                self._note_unsaved(m["id"], True)
+            else:
+                self._note_unsaved(m["id"], False)
+
+    def _note_unsaved(self, mid: str, on: bool) -> None:
+        before = bool(self._unsaved)
+        (self._unsaved.add if on else self._unsaved.discard)(mid)
+        if bool(self._unsaved) != before:
+            self._on_unsaved(not before)
+
+    def unsaved(self) -> bool:
+        """Is there a meeting whose last change is not on disk?"""
+        return bool(self._unsaved)
+
+    def retry(self) -> bool:
+        """Write what could not be written before. True if some still can't."""
+        with self.lock:
+            for mid in list(self._unsaved):
+                self.save(self._live[mid])
+            return bool(self._unsaved)
 
     def get(self, mid: str) -> dict:
         """The live dict, or a fresh copy from disk. Don't modify the result;
-        use edit()."""
+        use edit(). Raises MeetingDamaged, so that nothing that runs by itself
+        takes a stand-in for the meeting and writes it over the broken file."""
         with self.lock:
             return self._live.get(mid) or self._read(mid)
 
+    def look(self, mid: str) -> dict:
+        """get() for showing: a meeting that can't be read comes as a stand-in
+        marked "damaged", with what its folder still tells."""
+        with self.lock:
+            try:
+                return self.get(mid)
+            except (MeetingDamaged, OSError):
+                return {**_normalise({}, mid), "damaged": True}
+
     def snapshot(self, mid: str) -> dict:
         with self.lock:
-            m = self.get(mid)
+            m = self.look(mid)
             return {**m, "lines": [dict(l) for l in m["lines"]]}
+
+    def exists(self, mid: str) -> bool:
+        with self.lock:
+            return mid in self._live or os.path.isdir(self.dir(mid))
 
     def is_live(self, mid: str) -> bool:
         with self.lock:
@@ -208,16 +295,23 @@ class MeetingStore:
     @contextmanager
     def edit(self, mid: str) -> Iterator[dict]:
         """with store.edit(id) as m: change it; written when the block ends.
-        Unlike save(), a failed write raises: the user must hear about it."""
+        A live meeting is save()d, so what can't be written now is kept and
+        written later. Any other exists only on disk: a failed write raises."""
         with self.lock:
             m = self.get(mid)
             yield m
-            write_json(self._file(mid), m)
+            if self._live.get(mid) is m:
+                return self.save(m)
+            try:
+                write_json(self._file(mid), m)
+            except OSError as e:
+                raise NotSaved(*e.args) from e
 
     def discard(self, mid: str) -> None:
         """Remove a meeting that turned out to be empty."""
         with self.lock:
             self._live.pop(mid, None)
+            self._note_unsaved(mid, False)
             try:
                 os.unlink(self._file(mid))
                 os.rmdir(self.dir(mid))
@@ -231,6 +325,7 @@ class MeetingStore:
                 raise MeetingNotFound(mid)
             self._trash(self.dir(mid))
             self._live.pop(mid, None)
+            self._note_unsaved(mid, False)
             self._summaries.pop(mid, None)
 
     def trash_file(self, mid: str, name: str) -> None:
@@ -242,7 +337,8 @@ class MeetingStore:
     # ── All meetings ──
 
     def summary(self, m: dict) -> dict:
-        out = {k: v for k, v in m.items() if k not in ("lines", "clock", "schema", "unsaved")}
+        out = {k: v for k, v in m.items() if k not in ("lines", "clock", "schema", "unsaved",
+                                                       "event", "event_title", "event_guess", "sys_gaps")}
         out["line_count"] = sum(1 for l in m["lines"] if l.get("tag") != "dropped")
         out["in_person"] = in_person(m)
         return out
@@ -258,6 +354,9 @@ class MeetingStore:
                 log.warning("meeting %s unreadable, skipped: %s", mid, e)
 
     def list(self) -> list[dict]:
+        """Summaries, newest first. One that can't be read is there too, marked
+        "damaged": its recording may be fine, and gone without a word it would
+        look deleted."""
         out = []
         for mid in self.ids():
             try:
@@ -265,14 +364,20 @@ class MeetingStore:
                     if mid in self._live:
                         out.append(self.summary(self._live[mid]))
                         continue
-                    st = os.stat(self._file(mid))
-                    stamp = (st.st_mtime_ns, st.st_size)
+                    try:
+                        st = os.stat(self._file(mid))
+                        stamp = (st.st_mtime_ns, st.st_size)
+                    except FileNotFoundError:
+                        stamp = None
                     cached = self._summaries.get(mid)
-                    if not cached or cached[0] != stamp:
-                        cached = (stamp, self.summary(self._read(mid)))
+                    if not cached or cached[0] != stamp or stamp is None:
+                        m = self.look(mid)
+                        if m.get("damaged") and not cached:
+                            log.warning("meeting %s can't be read", mid)
+                        cached = (stamp, self.summary(m))
                         self._summaries[mid] = cached
                     out.append(dict(cached[1]))
-            except (MeetingNotFound, FileNotFoundError):
+            except MeetingNotFound:
                 continue
             except (OSError, ValueError, TypeError) as e:
                 log.warning("meeting %s unreadable, skipped: %s", mid, e)
@@ -333,9 +438,13 @@ class MeetingStore:
     def replace_lines(self, mid: str, lines: list[dict], **fields) -> Optional[str]:
         """Swap in a new transcript. The one it replaces, including whatever
         the user edited up to this moment, is written to versions/ first; if
-        that fails nothing changes. Returns the kept version's id."""
+        that fails nothing changes. Returns the kept version's id. This is also
+        how a damaged meeting gets a transcript again, and only because the
+        user asked for one; the broken file is set aside."""
         with self.lock:
-            m = self.get(mid)
+            m = self.look(mid)
+            if m.pop("damaged", False):
+                self._set_aside(mid)
             kept = None
             if m["lines"] and not any(v["lines"] == m["lines"] for v in self.versions(mid)):
                 kept = new_id()
@@ -347,18 +456,34 @@ class MeetingStore:
             m.update(lines=lines, **fields)
             try:
                 write_json(self._file(mid), m)
-            except OSError:
+            except OSError as e:
                 m.update(before)
-                raise
+                raise NotSaved(*e.args) from e
+            self._note_unsaved(mid, False)
             return kept
 
-    def restore_version(self, mid: str, vid: str) -> Optional[str]:
+    def _set_aside(self, mid: str) -> None:
+        """A second name for the broken file, so that writing a new one leaves
+        it there. Never two for the same content, never one over another."""
+        path, n = self._file(mid), 1
+        if not os.path.exists(path):
+            return
+        while True:
+            aside = os.path.join(self.dir(mid), "meeting.damaged%s.json" % ("" if n == 1 else f"-{n}"))
+            try:
+                return os.link(path, aside)
+            except FileExistsError:
+                if os.path.samefile(path, aside):
+                    return
+                n += 1
+
+    def restore_version(self, mid: str, vid: str, **fields) -> Optional[str]:
         self._version_file(mid, vid)  # validates the id
         v = next((v for v in self.versions(mid) if v["id"] == vid), None)
         if v is None:
             raise MeetingNotFound(vid)
         return self.replace_lines(mid, v["lines"],
-                                  **{k: v[k] for k in self._VERSION_FIELDS if k in v})
+                                  **{k: v[k] for k in self._VERSION_FIELDS if k in v}, **fields)
 
     # ── Launch ──
 

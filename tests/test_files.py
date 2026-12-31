@@ -72,9 +72,11 @@ class Upload(Base):
     def test_audio_not_kept_when_off(self):
         A.save_audio_retention("off")
         self.use(lambda x: transcript((0, 5, ME)))
-        mid = self.upload(place(6, (0.5, say("me", ME))))
+        audio = place(6, (0.5, say("me", ME)))
+        with mock.patch.object(A.tempfile, "tempdir", self.tmp):    # other tests may be running
+            mid = self.upload(audio)
         self.assertEqual(os.listdir(self.library.dir(mid)), ["meeting.json"])
-        self.assertEqual([n for n in os.listdir(A.tempfile.gettempdir()) if n.startswith("mt_")], [])
+        self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith("mt_")], [])
 
     def test_unreadable_file(self):
         r = self.http.post("/upload", data={"file": (io.BytesIO(b"not audio"), "x.mp3"), "language": "en"})
@@ -156,6 +158,13 @@ class Retranscribe(Base):
         self.assertEqual((v["lines"][0]["text"], v["language"]), ("the old text", "zh"))
         steps = [(e["state"], e["done"], e["total"]) for e in self.sent("retranscribe")]
         self.assertEqual(steps, [("running", 0, 0), ("running", 0, 1), ("running", 1, 1), ("done", 1, 1)])
+
+    def test_nobody_is_named_where_the_other_side_was_missing(self):
+        self.use(lambda x: transcript((0, 13, ME + " " + THEM)))
+        for fields, want in ((dict(sys_gaps=[[0.5, 2.0]]), ["", "sys"]), (dict(sys_lost_at=self.t1 - 0.5), ["mic", ""])):
+            mid = self.meeting(**fields)
+            self.assertEqual(self.run_job(mid)["state"], "done")
+            self.assertEqual([l["source"] for l in self.on_disk(mid)["lines"]], want)
 
     def test_failure_leaves_everything_as_it_was(self):
         before = self.on_disk(self.mid)

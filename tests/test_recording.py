@@ -192,7 +192,7 @@ class Sources(AppCase):
         with Recording(self, one_line) as rec:
             rec.feed(silence(7), place(7, (0.5, self.them)))
             self.wait(lambda: rec.meeting["lines"])
-            A._note_system_audio_lost()
+            A._note_system_audio(lost=True)
             rec.feed(place(6, (0.5, self.me)), None)
         self.assertEqual([l["source"] for l in rec.meeting["lines"]], ["sys", ""])
         self.assertAlmostEqual(rec.meeting["sys_lost_at"], 7, delta=0.3)
@@ -497,7 +497,7 @@ class Routes(AppCase):
         with mock.patch.object(A.sd, "InputStream", self.Mic), \
                 mock.patch.object(A, "BINARY", __file__), \
                 mock.patch.object(A, "_system_audio_permission", return_value="denied"), \
-                mock.patch.object(A, "_sys_capture_supervisor", lambda: None), \
+                mock.patch.object(A, "_sys_capture_supervisor", lambda watch: None), \
                 mock.patch.object(A, "_start_caffeinate"), mock.patch.object(A, "_stop_caffeinate"), \
                 mock.patch.object(A, "_ensure_local_worker"), \
                 mock.patch.object(A, "_transcribe_local", one_line), \

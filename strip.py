@@ -30,6 +30,12 @@ ELSEWHERE, OVER, DRAGGING = 1 / 10, 1 / 30, 1 / 60      # seconds between looks 
 _strip = None
 
 
+def near(notch, x, y):
+    """Is the pointer where letting go puts the strip on the notch? Not above
+    it: with a display arranged over the MacBook the pointer goes on up there."""
+    return notch["top"] - SNAP < y <= notch["top"] and abs(x - notch["middle"]) < notch["w"] / 2 + 110
+
+
 class _Panel(AppKit.NSPanel):
     def canBecomeKeyWindow(self):
         return False            # typing stays in the call
@@ -184,7 +190,7 @@ class _Strip(NSObject):
         what, x, y = self.grab
         if what == "move":
             at = self.notch()
-            if at and p.y > at["top"] - SNAP and abs(p.x - at["middle"]) < at["w"] / 2 + 110:
+            if at and near(at, p.x, p.y):
                 self.grab = ("changing", x, y)      # until the page asks for its {place}
                 self.js("snapped()")
             else:

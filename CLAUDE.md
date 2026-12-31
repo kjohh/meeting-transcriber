@@ -19,7 +19,7 @@
 app.py                                     ← Flask + pywebview entry，錄音、轉錄、HTTP API
 meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
 meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
-calendar_events.py                         ← 匯出時讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
+calendar_events.py                         ← 讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
 strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
@@ -30,6 +30,8 @@ static/text.js                             ← 介面上所有的字，中英各
 setup.py                                   ← py2app 打包設定
 requirements.txt                           ← Python deps
 native/Sources/coreaudio_tap/main.swift    ← Core Audio process tap 系統音擷取（+ --preflight / --request 權限查詢）
+native/Sources/coreaudio_tap/Clock.swift、Convert.swift
+                                           ← 不碰裝置、可以離線測的部分：時鐘怎麼選、轉成 16 kHz 單聲道
 native/.build/release/coreaudio_tap        ← 編譯後的 binary（不進 git，但 py2app 會 bundle 進 .app）
 scripts/build-app.sh                       ← 完整 build：icon → 內建模型（checksum）→ Swift → py2app → sign-and-package
 scripts/sign-and-package.sh                ← 由內而外簽章 + hardened runtime；DEVELOPER_ID 時公證 + dmg
@@ -39,8 +41,13 @@ tests/test_pure.py                         ← 純函式 unittest：python3.13 -
 tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
 tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
                                            ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
-tests/test_calendar.py                     ← 匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
-tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、重連、一直斷時的警告（用假的 helper）
+tests/test_calendar.py                     ← 用行事曆命名會議、匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
+tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、卡住、重連、一直斷時的警告、停止時不留 helper（用假的 helper）
+tests/test_mic.py                          ← 錄音中麥克風裝置不見、換一個接手、補靜音（用假的 PortAudio）
+tests/test_tap.py                          ← 編譯 helper 裡不碰裝置的部分來跑（fixtures/tap_check.swift）
+tests/test_store.py                        ← 不能掉資料的情況：磁碟滿、斷電後壞掉的檔案、開了第二份 App、還在忙就結束
+tests/test_page.py（_page.py 是共用工具）  ← 真的頁面接真的伺服器，用一個從不顯示的視窗裡的 WKWebView 跑
+tests/test_strip.py                        ← 那一條放開時會不會吸到瀏海
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
@@ -49,6 +56,7 @@ assets/icon.png、icon.svg                  ← 1024×1024 來源圖與向量原
 assets/ggml-silero-v6.2.0.bin              ← 語音偵測模型（Silero VAD，0.9 MB，MIT，直接進 git）
 ~/Library/Logs/Meeting Transcriber/        ← app.log（rotating）+ whisper.log
 meetings/<id>/                             ← 會議庫（同 .config.json 的目錄規則，source mode 已 gitignore）
+.lock                                      ← 一次只有一份 App 能用這個資料夾（flock，見「會議庫」），內容是那一份的 pid
 .draft.json                                ← 0.1.16 以前的自動存檔，啟動時搬進會議庫後刪除
 .config.json                               ← backend + onboarding flag 等設定（Groq 金鑰在鑰匙圈，不在這裡）（git-ignored，source mode 在 project root；bundle mode 在 ~/Library/Application Support/Meeting Transcriber/）
 .vocab.local                               ← 自訂詞彙（git-ignored，同上規則）
@@ -84,6 +92,12 @@ coreaudio_tap ─────┘                                                
 - **展開對話**：那一條往上長高約 4 行、可以往回捲，沒有外框，用同一片霧（shader 的 `up`）。視窗固定 880×320，那一列的中線永遠離底邊 110px（`strip.py` 的 `BASE` 和 `strip.html` 的 `BASE` 要一致）。靠近螢幕上緣時展開會先往下讓位，收起再回去。
 - **聲波**：`_bands` 每 100ms 算三個頻段（0 到 1），走 SSE `level`。播放錄音時的波是照文字時間模擬的，不是分析音檔。
 - **漸層**：一個 fragment shader。背景每秒約 12 格、視窗不在前面就停；那一條只在顯示時畫。淡色用高斯往外散，不要加 blur 或遮罩（會切出直邊）；沒聲音時波要淡掉，不要壓成一條線。
+- **一直成立才顯示的提示**：伺服器呼叫 `_notice(key, on)`，兩個視窗都會顯示，之後才連上的頁面從 `init` 的 `notices` 拿到。key 的說明在 `app.py`，字在 `text.js`，對照表在 `app.js` 和 `strip.html` 的 `NOTES`。`_set_status` 只送 `status` 事件，新介面沒有顯示它，所以會影響資料的事不能只靠它。
+- **頁面的內容以伺服器為準，但不打斷使用者**：
+  - `open()` 是使用者自己要去看某一場；App 自己換的一律用 `load()`，同一場內容變了用 `renew()`。後兩個不會把人從設定頁拉走，也不會重畫正在改的那一句（`stale` 記著，離開那一句才畫）。
+  - 每一句帶著 `index`。跟頁面上的下一個位置不同就重抓，不能直接接在後面，否則之後的修改會寫到別句。
+  - 視窗收起時動畫不會前進也不會結束，要等動畫就用 `anim()` 回的 `finished`，它最多等到動畫該結束的時間。
+- **改字**：打字停 0.25 秒就存（按下 ⌘ 馬上存），所以結束 App 不會掉字。`PATCH` 帶著 `was`（那一句原本的 `text`、`tr`、`start`），對不上伺服器就回 409 而且不寫；頁面把使用者打的字留在提示列，可以複製。沒帶 `was` 的呼叫照舊直接寫入，由呼叫的人自己確定 index 是對的。標題打到一半存過（`retitled`），離開時就算改回原樣也要再存一次；沒存過就不能存，會蓋掉行事曆剛換上的名稱。`renew()` 要等存檔做完才去抓，不然頁面會退回舊的那一句，下一次修改就對不上。
 - **文字**都在 `static/text.js`，加字要兩種語言一起加（測試會比對）。不寫死在 HTML 或 JS。選單列與系統對話框的字在 `app.py`（`UI_LOCALIZATION*`、`MENU_EN`）。
 - 所有互動都要有過場；`prefers-reduced-motion` 時關掉。文字對比至少 4.5:1，六組配色都要過。
 
@@ -99,11 +113,21 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 
 ### 系統音：Core Audio process tap（macOS 14.4+）
 
-原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:` / `NOTE:`（寫進 app.log）。
+原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:` / `NOTE:`（寫進 app.log）/ `DROP:`（錄到一半斷掉，helper 自己重建）/ `SILENT <秒數>`（有程式在放音，錄到的卻全是零，每 30 秒一次）。tap 是立體聲，轉單聲道要 `downmix = true`，不然只剩左聲道。
 
-**aggregate device 的時鐘不能綁正在用的耳機。** AirPods 同時當麥克風和輸出時，綁在它上面的擷取約 2 秒就斷，重開又斷：2026-12 有一場 57 分鐘的會議斷了 814 次，對方的聲音少一半（最可能是每次開始擷取都讓系統重新發布耳機裝置，這點是推論，沒有直接看到）。所以時鐘固定用內建喇叭（tap 錄的是所有程式的輸出，跟時鐘是誰無關），輸出裝置怎麼換都不用重開。有程式在放音卻錄到全零時，helper 依序換 `tap-only`、`output`（預設輸出裝置）；錄到過聲音的時鐘就固定用。3 秒沒有 callback 或取樣率變了就在程序內重建，空窗補靜音，跟麥克風對齊。取樣率要讀 aggregate 的，不能只信 `kAudioTapPropertyFormat`。app.log 會寫用了哪個時鐘、實際取樣率、有聲音的比例、輸出入裝置的變化（只寫類型和編號，不寫名稱和 UID）。
+**aggregate device 的時鐘不能綁正在用的耳機。** AirPods 同時當麥克風和輸出時，綁在它上面的擷取約 2 秒就斷，重開又斷：2026-12 有一場 57 分鐘的會議斷了 814 次，對方的聲音少一半（最可能是每次開始擷取都讓系統重新發布耳機裝置，這點是推論，沒有直接看到）。所以時鐘固定用內建喇叭（tap 錄的是所有程式的輸出，跟時鐘是誰無關），輸出裝置怎麼換都不用重開。有程式在放音卻錄到全零時，helper 依序換 `tap-only`、`output`（預設輸出裝置）；錄到過聲音的時鐘就固定用，「錄到過」只算在那個時鐘上。**`output` 是藍牙時，不會因為全零而輪到它**：提早進會議、大家還沒講話時也是全零，第一句話剛好落在那段就會固定在耳機上。只有另外兩個都建不起來或完全沒有 callback 時才用。3 秒沒有 callback 或取樣率變了就在程序內重建（從頭到尾沒有 callback 的時鐘直接換下一個），空窗補靜音，跟麥克風對齊。取樣率要讀 aggregate 的，不能只信 `kAudioTapPropertyFormat`。app.log 會寫用了哪個時鐘、實際取樣率、有聲音的比例、輸出入裝置的變化（只寫類型和編號，不寫名稱和 UID）。
 
-只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。
+只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。helper 在程序內重建（`DROP:`）也算一次。
+
+helper 自己重建後，會把中斷的時間整段補成零送出來。中斷期間 chunk worker 照樣依麥克風的長度往前切，所以切掉但對方那路還沒到的長度記在 `_sys_owed`，之後收到的先扣掉，否則同一段時間算兩次，之後的時間都會偏晚。**只有超過 0.3 秒沒收到資料才算中斷**：兩個裝置的時鐘本來就會慢慢拉開，那種差距 helper 不會補，當成欠的去扣，每一段都會丟掉對方的聲音。切的當下還分不出來時先記在 `_sys_short`，等下一筆資料來了才決定。重新 spawn 的不會補，由 `_align_sys_buf` 對齊，同時把 `_sys_owed` 歸零。
+
+其他情況（都在 `_sys_capture_supervisor` 和 `SysAudio`）：
+
+- **卡住**：沒有程式放音時 helper 也會送零，所以 8 秒 stdout 和 stderr 都沒有東西就是卡住，砍掉重開。權限還沒決定時等 60 秒，因為 macOS 的詢問可能還開著。
+- **連續失敗 6 次**：告訴使用者只剩麥克風，之後每 45 秒再試；暫停再繼續會馬上重試。這段時間記在會議的 `sys_lost_at`，恢復後移到 `sys_gaps`（[開始, 結束] 秒數），那段的行不標是誰講的。
+- **每場錄音一個 stop `Event`**（`Session.stop`）：迴圈、讀取、等待都看它，不看 `_recording`。以前看 `_recording`，在重連的等待中按停止再開始，舊的 thread 會在新的一場繼續寫。helper 一律由開它的 thread 收掉。
+- **沒有權限的警示**：READY 不會解除它（沒權限時 tap 照樣會跑），真的錄到聲音才解除。
+- **有程式放音卻全是零**：廣播 `notice` 的 `sys_silent`。這場還沒錄到過聲音時 90 秒才說，錄到過之後要 180 秒，因為提早進會議、別人都靜音時看起來一樣；文字也只說「如果對方已經在說話」。
 
 - 權限查詢走 TCC SPI（同 insidegui/AudioCap 做法），在 helper 內：`--preflight` 不跳視窗、`--request` 跳系統對話框。TCC 把 helper 歸屬到 responsible process（.app），所以從 terminal 直接跑 helper 會以 terminal 的身分查，測試要用 .app。
 - 沒權限時 tap 不報錯，只會給全零的聲音，所以 `/start` 先 preflight，denied 就直接顯示警示。
@@ -145,6 +169,14 @@ Groq 金鑰存 Keychain（generic password，service `Meeting Transcriber`），
 - buffer 長度看麥克風與系統音**較長的那個**：系統音中途斷掉會留一小段殘留，只看它的話，麥克風錄到的要到 `/stop` 才會送出去
 - **`OVERLAP = 1.0`** — 僅「hard-cap」trigger 保留 overlap tail；silence-trigger 句子已結束，不保留（避免 stale audio 拖到下一輪觸發鬼影 chunk）。保留的 1s overlap 會被轉錄兩次，由 `_dedup_boundary` 在 append 前砍掉接縫重複（見下）
 
+**麥克風裝置會不見**（AirPods 斷線、沒電）：PortAudio 不報錯，只是不再呼叫 callback。`_mic_supervisor` 發現 2 秒沒有 callback（暫停時 callback 照樣會來，所以不會誤判），就用當下的預設裝置重開；開不起來廣播 `notice` 的 `mic_lost`，最慢每 10 秒再試。
+
+- PortAudio 只在啟動時列一次裝置，所以 `/start` 和重開之前都要重新初始化（`_refresh_devices`）。**有任何 stream 開著時不能做**：設定頁的麥克風預覽會先被關掉。開關、列出裝置都要拿 `_devices()`。
+- 空窗補靜音，長度照時鐘和絕對位置（`_buf_cut`）算，不能只看 buffer 長度：這段時間 chunk worker 照樣在切系統音，會切掉比麥克風現有還多的量。
+- 麥克風 stream 開好之後歸這個 thread 管，也由它關，而且**只關自己開的**：裝置卡住超過 `STOP_WAIT` 時，它會活到下一場開始之後，那時 `_mic_stream` 已經是別場的。開好後還要再看一次錄音是不是已經結束。
+
+**停止時先停來源，再告訴 chunk worker**（`_recording = False`）：反過來的話，裝置裡最後 0.1 到 0.4 秒收不到。裝置卡住時 `/stop` 最多等 `STOP_WAIT`（6 秒），沒收完的 thread 自己收，不會碰到下一場。
+
 **`_chunk_worker` 只在拿 snapshot 與移除已用掉的 sample 時持有 `_buf_lock`** — 麥克風 callback 每 100ms 要拿一次這把鎖，語音偵測掃完整段也要約 100ms，包在鎖裡可能掉音。能分兩次上鎖，是因為錄音中只有這個 thread 會從 buffer 移除東西（callback 只 append，`/pause` 的 flush 也由它做）；不要另開 thread 清 buffer。
 
 ### 為什麼有 `_BILINGUAL_PROMPT` 跟 prompt chain
@@ -170,6 +202,10 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - **`auto`**：兩邊都不動（使用者沒宣告語言,中英夾雜可能是真的）。
 
 ### 停止錄音與下一場
+
+每個 chunk 記著切下來當時的語言和轉錄方式（`ChunkInfo`），停止後馬上換語言，只影響下一場。`/language` 要拿 `_lifecycle_lock`，才不會搶在最後一段切下來之前。下一場的語言、轉錄方式或模型不同時，`/start` 會等上一場轉完。
+
+**載入模型時不能拿著 `_lifecycle_lock`**（`/start` 自己除外）：暫停和停止都要等它，這段時間還在錄。檔案要用本機模型時拿 `_model_lock`，本機模式的 `/start` 也要先拿它，所以兩邊不會搶同一個 worker。順序固定是 `_model_lock` 先、`_lifecycle_lock` 後。
 
 `/stop` 立刻廣播 `state`，會議變成 `finishing`，等這一場的 chunk 全部轉完（`Session.wait_drained`，不設上限）才算結束。慢的 Mac 可能要一陣子，所以下一場可以先開始：排隊中的 chunk 留在 queue，由同一個 consumer 接著處理，每個 chunk 自己記得屬於哪一場。以前是等 30 秒就放棄，下一次 `/start` 會把剩下的清掉。
 
@@ -223,14 +259,19 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - 正在用的會議由 `MeetingStore` 發同一個 dict（live），其他的從磁碟讀。讀改寫都在 `_library.lock` 裡；這把鎖會做磁碟 I/O，**不能在音訊 callback 或持有 `_buf_lock` 時拿**。
 - chunk 自己帶著所屬的會議，晚到的結果不會寫進下一場。
 - 舊的「草稿」變成會議上的 `unsaved` 標記。新介面不再詢問要不要恢復（會議都在清單裡），啟動時直接拿掉標記。
+- **存不進去**（磁碟滿）：錄音中的會議留在記憶體，每 10 秒重試，結束 App 前再試一次，期間顯示 `not_saved`。不在記憶體裡的會議就直接回 507。`write_json` 在改名前用 `F_BARRIERFSYNC` 把內容送進磁碟；macOS 的 `fsync` 不保證順序，斷電可能留下空檔。
+- **讀不出來的 `meeting.json`**：`get()` 會丟 `MeetingDamaged`，所以自動跑的程式都不會碰它；清單和頁面用 `look()`，拿到標了 `damaged` 的替身。使用者要求重新轉錄（或換回舊版本）成功後才寫新的，壞掉的那份留成 `meeting.damaged.json`。
+- **一次只有一份 App**：啟動時先用 `flock` 鎖住資料夾裡的 `.lock`，拿不到就把已經開著的那份叫到前面，然後結束，什麼都不寫。以前第二份會把正在錄的會議當成當機，轉檔後刪掉還在寫的 WAV。程式當掉時 macOS 會自己放開這把鎖。資料夾所在的磁碟不支援鎖時照常開，但不做復原、整理和清暫存檔。
 - 刪除一律移到垃圾桶。`MeetingStore` 只碰 `<root>/<id>/<固定檔名>`，root、id、檔名都會檢查；程式與測試都沒有遞迴刪除，不要加。
-- 錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
+- 還沒做完就關視窗：`_before_quit` 依 `_unfinished()`（沒存到、錄音中、收尾、匯入、重新轉錄）切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。問句在 `QUIT_WORDS`；pywebview 先讀文字才通知要關閉，所以由 `WindowWords` 在被讀的當下決定。
 
 ### 保留錄音
 
 chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz 立體聲，左麥克風、右系統音），結束後用 `afconvert` 轉成 m4a（立體聲 48 kbps，1 小時約 18 MB），轉失敗就留 WAV。當機後檔頭的長度是舊的，啟動時依檔案大小修正再轉。設定 `audio_retention`：`keep`（預設）、`30d`（啟動時刪 30 天前的錄音，不動逐字稿）、`off`（不寫）。
 
-重新轉錄（`_retranscribe_meeting`）先收齊新的行，成功才換；換掉的那份連同使用者的修改存進 `versions/`，可以還原。本機轉錄只有一個 worker，錄音優先：有錄音在跑時，上傳與重新轉錄會等。
+重新轉錄（`_retranscribe_meeting`）先收齊新的行，成功才換；換掉的那份連同使用者的修改存進 `versions/`。選單列出每一個跟目前內容不同的版本；還原本身也會多存一版，所以不能固定還原最新的那一個。本機轉錄只有一個 worker，錄音優先：錄音中，或剛結束的會議還有幾段沒轉完時，上傳與重新轉錄會等。
+
+轉檔後音檔換了一個，頁面的網址帶著檔名（`?file=`），換了就重新載入並接著原本的位置播；要舊檔名的請求回 404，不會拿到另一個檔案的位元組。
 
 ### 誰在講話
 
@@ -239,7 +280,7 @@ chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz �
 - **回音**：沒戴耳機時對方的聲音會從喇叭進麥克風。用波形的互相關（GCC-PHAT）判斷：同一個聲音會有尖峰（實測 6 以上，多半 10–12），兩個人同時講不會（5.7 以下）。有回音時估它的音量，麥克風要明顯更大聲才算有人在講。
 - **切點**：Whisper 常把一來一往併成一段，時間也不準，所以照兩邊講話長度的比例把字分過去，優先切在標點（`_deal`）。
 - 整塊判斷完才切：幻覺、迴圈的過濾看整個 chunk，不然單獨一句「OK.」會被當成幻覺丟掉。
-- **面對面開會**：系統音沒有人聲（`in_person: true`），大家都在麥克風上，`mic` 不等於「我」，介面不能標。系統音中途放棄後（`sys_lost_at`）的行 `source` 是空的。
+- **面對面開會**：系統音沒有人聲（`in_person: true`），大家都在麥克風上，`mic` 不等於「我」，介面不能標。系統音放棄期間（`sys_lost_at`、`sys_gaps`）的行 `source` 是空的。
 
 ### 匯出：App 不做摘要
 
@@ -250,12 +291,15 @@ chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz �
 
 行事曆（`calendar_events.py`）：
 
-- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。勾了「會議資訊」才 import 和載入，啟動和錄音都不會碰到。
-- 每次匯出都重查，不存進會議：依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
+- **自動命名**（設定 `calendar`：`on`／`off`／空的是還沒決定）：開啟後，每場錄音在收到第一段聲音、`clock` 有了時間時查一次（`/start` 回應的當下還沒有，查不到；會議中就看得到名稱，當成至少錄 15 分鐘來挑，免得提早開始時選到上一場），結束後用實際長度再查一次。開啟時和 App 啟動時，把還沒查過的錄音補上。關著的時候完全不載入 EventKit（載入約多 21 MB）。
+- 結果存在會議的 `event`（`None` 沒查過、`{}` 沒有對到）和 `event_title`。`event_guess` 表示只在剛開始時查過，當機後下次啟動會用實際長度再查。名稱只在它是預設名稱或 `event_title` 時才換，所以使用者改過的不會動；清空名稱會回到行事曆的名稱。`event` 有受邀的人，不放進清單的 API。
+- 還沒決定時，有錄音可以命名就在畫面上問一次；關掉那一列等於 `off`。在匯出選單允許也會開啟，但不會蓋過 `off`。
+- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。自動命名開著，或匯出勾了「會議資訊」，才 import 和載入。
+- 匯出時會議有存 `event` 就用它，沒有才查。依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
 - 挑選：重疊最多的；差距在兩成以內算一樣好，依序看使用者有沒有受邀、人數、時間吻合。整天的、取消的、使用者拒絕的都不算。
 - 只帶名稱、時間、人名。名稱裡的連結和 email 會拿掉，只有 email 的人取 @ 前面那段，會議室不列。
 - 任何問題（沒權限、沒有事件、失敗、超過 3 秒）都只是不附行事曆，匯出照常。選單會說明這次有沒有附。
-- 只有按選單裡的「開啟」才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
+- 只有按「開啟」（提示列、設定頁或匯出選單）才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
 
 ### 金鑰驗證
 
@@ -289,6 +333,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### Flask 設定
 
+- `tests/test_page.py` 的頁面在 `document.hidden` 的狀態下跑（跟錄音中一樣）。要看得到的樣子、真的按鍵，用無頭 Chromium 接同一個伺服器。
 - `MT_DATA_DIR` 可以把設定、會議庫、log 全部指到別的資料夾，測試與試跑一律要設，不要碰到真的會議
 - 隨機 port（`MT_PORT` 可指定），threaded，daemon thread
 
@@ -304,7 +349,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### 全域 audio state
 
-`_recording`, `_paused`, `_backend`, `_language`, `_sys_buf`, `_mic_buf`, `_prompt_chain`, `_chunk_worker_thread`, `_mic_test_stream` 都是 module global。多執行緒共用，buffer 寫入要持 `_buf_lock`。
+`_recording`, `_paused`, `_backend`, `_language`, `_sys_buf`, `_mic_buf`, `_prompt_chain`, `_chunk_worker_thread`, `_mic_stream`, `_mic_test_stream` 都是 module global。多執行緒共用，buffer 寫入要持 `_buf_lock`。
 
 ### `_chunk_worker_thread` join 機制
 
@@ -312,7 +357,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### Pause 會釋放系統音擷取
 
-`/pause` 期間 `_sys_capture_supervisor` 會 terminate Swift proc 並 idle（不持有 audio tap），resume 時自動重 spawn。代價：resume 後系統音有 ~1s 重連空窗。`_read_sys_stdout` 在 `_paused` 時也會 return（迴圈條件含 `not _paused`），這正是觸發 supervisor 釋放的訊號。麥克風 stream 不釋放（很輕、resume 要立即可用）。
+`/pause` 期間 `_sys_capture_supervisor` 會 terminate Swift proc 並 idle（不持有 audio tap），resume 時自動重 spawn。代價：resume 後系統音有 ~1s 重連空窗。`_read_sys_stdout` 在 `_paused` 時也會 return（迴圈條件是 `not _paused`），這正是觸發 supervisor 釋放的訊號。麥克風 stream 不釋放（很輕、resume 要立即可用）。
 
 ## 已知坑與限制
 
