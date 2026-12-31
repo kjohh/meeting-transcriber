@@ -1,10 +1,13 @@
 """Around a recording: stopping while the transcription is behind, what the
 wave shows, and the settings of the look."""
+import json
+import os
 import pathlib
 import re
 import threading
 import time
 import unittest
+import wave
 from datetime import datetime
 from unittest import mock
 
@@ -44,7 +47,14 @@ class FakeDevices(AppCase):
         p = mock.patch.object(A.sd, "InputStream", mock.MagicMock())
         p.start()
         self.addCleanup(p.stop)
+        self.addCleanup(self._end_consumer)
         self.addCleanup(self.gate.set)
+
+    def _end_consumer(self):
+        """Or it goes on with the chunks of the next test."""
+        A._consumer_should_exit.set()
+        if A._transcribe_consumer_thread is not None:
+            A._transcribe_consumer_thread.join(10)
 
     def start(self):
         r = self.post("/start", language="en", backend="local")
@@ -227,6 +237,36 @@ class Stopping(FakeDevices):
             job.join(10)
             self.assertEqual((loaded, A._recording), (["zh", "en"], True))
             self.post("/stop")
+
+    def test_thrown_away_while_the_last_chunks_wait(self):
+        """The one under way can't be called back, the others are not begun, and
+        nothing of the meeting is written again."""
+        mid = self.start()
+        self.talk()
+        A.app.test_client().post("/pause")          # each a chunk of its own
+        self.wait(lambda: A._session.pending == 1)
+        A.app.test_client().post("/pause")
+        self.talk()
+        self.assertEqual(self.http.delete(f"/meetings/{mid}").status_code, 409)     # still recording
+        stop = self.stop_in_background()
+        self.wait(lambda: {"recording": False, "paused": False} in self.sent("state"))
+        self.assertEqual((self.state(mid), A._unfinished()), ("finishing", "finishing"))
+        self.assertEqual(self.http.delete(f"/meetings/{mid}").status_code, 200)
+        self.assertEqual((A._unfinished(), self.get("/meetings")["meetings"]), ("", []))
+        self.gate.set()
+        stop.join(10)
+        self._wait_idle()
+        self.assertEqual((len(self.heard), A._finishing), (1, set()))
+        self.assertEqual((self.sent("transcript"), self.sent("meeting_deleted")), ([], [{"id": mid}]))
+        self.assertEqual((os.listdir(self.library.root), os.listdir(self.trash)), ([], [mid]))
+        with open(os.path.join(self.trash, mid, "meeting.json")) as f:
+            self.assertEqual(json.load(f)["lines"], [])
+        with wave.open(os.path.join(self.trash, mid, "audio.wav")) as w:            # and can be put back
+            self.assertAlmostEqual(w.getnframes() / SR, 4, delta=0.5)
+        second = self.start()                       # the next one is not affected
+        self.talk()
+        self.post("/stop")
+        self.assertEqual([l["text"] for l in self.on_disk(second)["lines"]], ["chunk 2"])
 
     def test_consumer_that_has_left_is_replaced(self):
         self.gate.set()

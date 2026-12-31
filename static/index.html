@@ -14,7 +14,7 @@
   </div><div class="qn" id="qn"><p><span></span></p></div><div class="qp off" id="qp"></div></div>
   <label class="find"><i data-p="find"></i><input id="q" data-ph="find" data-al="find" spellcheck="false"></label>
   <nav class="list" id="list" data-al="menuL"><div class="pick" id="pick"></div></nav>
-  <div class="foot"><button data-a="settings" id="setb"><i data-p="set"></i><span data-i="set"></span></button></div>
+  <div class="foot"><div class="selbar" id="selbar" inert><b id="seln" role="status"></b><button class="btn" data-a="unpick" data-i="cancel"></button><button class="btn d" data-a="delPicked"><i data-p="bin"></i><span data-i="delB"></span></button></div><button data-a="settings" id="setb"><i data-p="set"></i><span data-i="set"></span></button></div>
 </aside>
 <main class="main" id="main">
   <div class="top"><div><input class="title" id="title" data-al="title" spellcheck="false"><div class="meta" id="meta"></div></div><button class="btn" data-a="export" id="expb" aria-haspopup="dialog"><i data-p="send"></i><span data-i="exp"></span></button><button class="btn icon" data-a="menu" id="more" data-al="more" aria-haspopup="menu"><i data-p="more"></i></button></div>
@@ -24,6 +24,7 @@
   <div class="pop off" id="menu" role="menu"></div><div class="pop off" id="exp" role="dialog" data-al="exp"></div>
 </main>
 <section class="prefs off" id="prefs"></section>
+<div class="pop off" id="ctx" role="menu"></div>
 <div class="veil off" id="veil"><div class="dlg" role="dialog" aria-modal="true" id="dlg"></div></div>
 <div class="toast off" id="toast" role="status"></div></div>
 <audio id="audio" preload="metadata"></audio>

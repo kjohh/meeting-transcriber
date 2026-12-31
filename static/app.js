@@ -2,7 +2,7 @@
    things only macOS can do go through window.pywebview.api. */
 {
 /* ── small tools ── */
-const ICONS = {mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>', find: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>', set: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>', more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>', play: '<path d="M8 5v14l11-7z" fill="currentColor"/>', pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>', ok: '<path d="m5 12 5 5 9-10"/>', send: '<path d="M12 15V4M8 8l4-4 4 4M5 14v5h14v-5"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5h10"/>', bin: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>', up: '<path d="M12 16V5M8 9l4-4 4 4M5 20h14"/>', re: '<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>', back: '<path d="M4 11a8 8 0 1 1 2 6M4 5v6h6"/>', stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>', down: '<path d="m7 10 5 5 5-5"/>', tuck: '<path d="M19 5l-6 6M13 6v5h5M5 19l6-6M11 18v-5H6"/>', x: '<path d="M7 7l10 10M17 7 7 17"/>'};
+const ICONS = {mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>', pen: '<path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/>', find: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>', set: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>', more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>', play: '<path d="M8 5v14l11-7z" fill="currentColor"/>', pause: '<path d="M8 5v14M16 5v14" stroke-width="3"/>', ok: '<path d="m5 12 5 5 9-10"/>', send: '<path d="M12 15V4M8 8l4-4 4 4M5 14v5h14v-5"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5h10"/>', bin: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>', up: '<path d="M12 16V5M8 9l4-4 4 4M5 20h14"/>', re: '<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>', back: '<path d="M4 11a8 8 0 1 1 2 6M4 5v6h6"/>', stop: '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/>', down: '<path d="m7 10 5 5 5-5"/>', tuck: '<path d="M19 5l-6 6M13 6v5h5M5 19l6-6M11 18v-5H6"/>', x: '<path d="M7 7l10 10M17 7 7 17"/>'};
 const I = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 document.querySelectorAll('i[data-p]').forEach(e => { e.outerHTML = I(e.dataset.p); });
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
@@ -40,6 +40,7 @@ const S = {
   re: {active: false}, upload: null, versions: [], doing: null,
   exp: {translation: true, details: false, brief: false}, bars: {},
   notes: [], kept: [],                  // notices of the server; typed text that could not be saved
+  picked: new Set(), anchor: null,      // meetings picked with Command or Shift; where a Shift range begins
 };
 const find = id => S.list.find(m => m.id === id);
 const isLive = id => !!S.rec && S.rec.id === id;
@@ -101,13 +102,74 @@ function drawList() {
     for (const [m, hit] of rows) {
       const g = groupOf(m);
       if (g !== group) { group = g; html += `<h2>${esc(g)}</h2>`; }
-      html += `<button class="m" data-m="${esc(m.id)}"><b>${mark(nameOf(m))}</b>${under(m, hit)}</button>`;
+      html += `<button class="m${S.picked.has(m.id) ? ' on' : ''}" data-m="${esc(m.id)}"><b>${mark(nameOf(m))}</b>${under(m, hit)}</button>`;
     }
     [...box.children].forEach(e => e !== pick && e.remove());
     pick.insertAdjacentHTML('afterend', html || (S.hits ? `<h2>${esc(tx('none', S.q))}</h2>` : ''));
   });
+  const seen = new Set(rows.map(([m]) => m.id));
+  for (const id of S.picked) if (!seen.has(id)) S.picked.delete(id);      // or they'd be deleted unseen
+  drawPicked();
   drawPick();
 }
+/* Command adds one or takes it away, Shift takes all from the last one clicked
+   to this, a plain click opens. The meeting on screen counts as the first, also
+   when the app went there by itself: see load(). */
+function pick(id, range) {
+  const ids = $$('.m').map(e => e.dataset.m);
+  if (!S.picked.size && S.view === 'meeting' && ids.includes(S.cur) && (range || S.cur !== id)) S.picked.add(S.cur);
+  if (range) {
+    const from = [S.anchor, S.cur, id].find(i => ids.includes(i));          // it may be gone, or not found
+    const [a, b] = [ids.indexOf(from), ids.indexOf(id)].sort((x, y) => x - y);
+    S.picked = new Set(ids.slice(a, b + 1));
+  } else {
+    S.picked.has(id) ? S.picked.delete(id) : S.picked.add(id);
+    S.anchor = id;
+  }
+  drawPicked();
+}
+function unpick() { S.picked.clear(); S.anchor = S.cur; drawPicked(); }
+function drawPicked() {
+  const n = S.picked.size;
+  $$('.m').forEach(e => { e.classList.toggle('on', S.picked.has(e.dataset.m)); e.setAttribute('aria-pressed', S.picked.has(e.dataset.m)); });
+  $('.side').classList.toggle('picking', n > 0);
+  $('#selbar').inert = !n;
+  if (n) $('#seln').textContent = tx('picked', n);
+}
+const busy = m => working(m) || isLive(m.id);
+/* To the Trash, one or many. Those still being recorded or transcribed stay. */
+function askDelete(ids) {
+  const all = ids.map(find).filter(Boolean), go = all.filter(m => !busy(m)), stay = all.length - go.length;
+  if (!go.length) return toast(tx('delBusy'));
+  ask(go.length > 1 ? tx('delHN', go.length) : tx('delH'), (go.length > 1 ? tx('delPN') : tx('delP', nameOf(go[0]))) + (stay ? tx('delStay', stay) : ''), tx('delB'), async () => {
+    going = new Set(go.map(m => m.id));
+    unpick();
+    let n = 0;
+    for (const id of [...going]) if (await call('DELETE', '/meetings/' + id)) n++; else going.delete(id);
+    if (n) toast(n > 1 ? tx('tBinN', n) : tx('tBin'));
+  }, true);
+}
+let going = new Set();                  // being deleted: not where to go next
+/* The menu of a right click: for the one under the pointer, or for all that are
+   picked when it is one of them. */
+function context(e, id) {
+  const many = S.picked.size > 1 && S.picked.has(id), m = find(id), box = $('#ctx'), off = busy(m);
+  shut();
+  const item = (a, i, t, no, cls = '') => `<button role="menuitem" class="${cls}" data-c="${a}" ${no ? 'disabled' : ''}>${I(i)}${esc(t)}</button>`;
+  box.innerHTML = many ? item('del', 'bin', tx('delN', S.picked.size), false, 'red')
+    : item('name', 'pen', tx('rename'), m.damaged) + item('export', 'send', tx('exp'), off || !m.line_count) + (m.has_audio ? item('retr', 're', tx('retr'), off || S.re.active) : '') + '<hr>' + item('del', 'bin', tx('del'), off, 'red');
+  box.of = many ? [...S.picked] : [id];
+  const w = box.offsetWidth, h = box.offsetHeight, x = Math.min(e.clientX, innerWidth - w - 8), y = e.clientY + h + 8 > innerHeight ? Math.max(8, e.clientY - h) : e.clientY;
+  box.style.cssText = `left:${x}px;top:${y}px;--ox:${e.clientX - x}px;--oy:${e.clientY - y}px`;
+  if (!many) $(`.m[data-m="${id}"]`).classList.add('asked');
+  box.classList.remove('off');
+}
+const CONTEXT = {
+  del: ids => askDelete(ids),
+  async name([id]) { await open(id); const t = $('#title'); if (S.m?.id === id) { t.focus(); t.select(); } },
+  async export([id]) { await open(id); if (S.m?.id === id) exporting(); },
+  async retr([id]) { await open(id); if (S.m?.id === id) DO.retr(); },
+};
 function drawPick() {
   $$('.m').forEach(e => e.setAttribute('aria-current', e.dataset.m === S.cur && S.view === 'meeting'));
   const e = $('.m[aria-current=true]'), p = $('#pick');
@@ -181,8 +243,9 @@ async function load(id, jumpTo) {
   const n = ++opening, missed = [], before = find(id);
   stopAudio();
   menusOff();
-  S.cur = id;
+  S.cur = S.anchor = id;
   drawPick();
+  $('.m[aria-current=true]')?.scrollIntoView({block: 'nearest', behavior: still.matches || document.hidden ? 'instant' : 'smooth'});
   catching.add(missed);
   const d = id && await get('/meetings/' + id);
   const fade = n === opening && anim($('#script'), [{opacity: 1}, {opacity: 0}], {duration: S.m ? 110 : 0, fill: 'both'});
@@ -198,6 +261,7 @@ async function load(id, jumpTo) {
   fade.cancel();
   drawPlayer();
   drawDoing(true);
+  drawBars();
   if (S.m) anim($('#title'), [{opacity: 0, transform: 'translateY(6px)'}, {opacity: 1, transform: 'none'}], {duration: 420});
   if (jumpTo != null) setTimeout(() => jump(jumpTo), 260);
   missed.forEach(addLine);
@@ -396,6 +460,7 @@ async function record() {
   (S.view === at ? open : load)(d.meeting);     // the user may have gone to the settings meanwhile
 }
 /* From the event stream, so both windows agree. */
+let freshT;
 function recState(d, id) {
   if (!d.recording) {
     const was = S.rec?.id;
@@ -403,7 +468,9 @@ function recState(d, id) {
     drawRecord();
     drawQuick();
     if (was) { const m = find(was); if (m) putSummary({...m, state: 'finishing'}); if (S.cur !== was) { if (!typing() || !document.hasFocus()) load(was); } else if (S.m?.id === was) { S.m.state = 'finishing'; drawHead(); drawLines(); drawPlayer(); drawDoing(); } }
-    delete S.bars.sys; delete S.bars.queue; drawBars();
+    delete S.bars.sys; delete S.bars.queue;
+    if (was) { S.bars.fresh = was; clearTimeout(freshT); freshT = setTimeout(() => { delete S.bars.fresh; drawBars(); }, 60000); }
+    drawBars();
     return;
   }
   S.rec ||= {id, paused: false, banked: 0, since: 0};
@@ -584,7 +651,7 @@ function look(l) {
 
 /* ── menus, dialogs, messages ── */
 let back = null;
-function menusOff() { lookAway(); $('#menu').classList.add('off'); $('#exp').classList.add('off'); }
+function menusOff() { lookAway(); $('#menu').classList.add('off'); $('#exp').classList.add('off'); $('#ctx').classList.add('off'); $$('.m.asked').forEach(e => e.classList.remove('asked')); }
 function shut() { menusOff(); qshut(); }
 function dialog(html, cls = '', label = '') {
   shut();
@@ -625,6 +692,7 @@ function drawBars() {
   S.notes.forEach(k => NOTES[k] && bar(k, 'bad', ...NOTES[k]()));
   if (b.sys) bar('sys', 'bad', ...b.sys === 'unstable' ? [tx('bSysU')] : [tx('bSys'), 'sysSettings', tx('bSysB')]);
   if (b.queue > 2) bar('queue', '', tx('bQueue', b.queue), '', '', false);
+  if (b.fresh && b.fresh === S.cur) bar('fresh', '', tx('bFresh'), 'drop', tx('bFreshB'));
   if (b.update) bar('update', '', tx('bUpdate', b.update.version), 'update', tx('bUpdateB'));
   if (calOffer()) bar('cal', '', tx('bCal'), 'calNames', tx('pGo'));
   const box = $('#bars'), had = new Map([...box.children].filter(e => !e.gone).map(e => [e.dataset.b, e]));
@@ -790,7 +858,8 @@ const DO = {
   async retr() { shut(); if (S.backend === 'cloud' && !S.hasKey) return needKey(); await post(`/meetings/${S.cur}/retranscribe`, {backend: S.backend, language: S.lang}); },
   stopRe: () => call('DELETE', `/meetings/${S.cur}/retranscribe`),
   copyKept: b => { const k = S.kept.find(k => 'kept' + k.n === b.closest('.barn').dataset.b); navigator.clipboard.writeText(k.text).then(() => toast(tx('tCopy')), () => toast(tx('tFail'))); },
-  del: () => { const m = S.m; ask(tx('delH'), tx('delP', nameOf(m)), tx('delB'), async () => { if (await call('DELETE', '/meetings/' + m.id)) toast(tx('tBin')); }, true); },
+  del: () => askDelete([S.m.id]), delPicked: () => askDelete([...S.picked]), unpick,
+  drop: async () => { const id = S.bars.fresh; delete S.bars.fresh; drawBars(); if (await call('DELETE', '/meetings/' + id)) toast(tx('tBin')); },
   guide: () => { way = S.backend; guide(1); }, obNext: guideNext, obPrev: () => guide(guideAt - 1),
   logs: () => native()?.reveal_logs?.(), sysSettings: () => native()?.open_system_audio_settings?.(), micSettings: () => native()?.open_microphone_settings?.(),
   notices: async () => { const md = await fetch('/notices').then(r => r.text()); dialog(`<h2>${tx('hNotices')}</h2><div id="notices">${markdown(md)}</div><div class="act"><button class="btn p" data-a="no">${tx('close')}</button></div>`, 'wide', tx('hNotices')); },
@@ -865,6 +934,7 @@ document.addEventListener('click', e => {
   const t = e.target, b = t.closest('button'), d = b?.dataset || {};
   if (t.isConnected && !t.closest('#quick')) qshut();
   if (!t.closest('#menu,#exp') && !b?.matches('#more,#expb')) menusOff();
+  if (d.c) return CONTEXT[d.c]($('#ctx').of);
   if (t.closest('a[href^=http]')) return;
   if (t.id === 'veil') return mustAnswer() ? undefined : undialog();
   if (b?.id === 'rec') return record();
@@ -874,7 +944,8 @@ document.addEventListener('click', e => {
   if (d.rm) { anim(b, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(.8)'}], {duration: 160, fill: 'both'}).finished.then(() => b.remove()); return dropWord(d.rm); }
   if (d.v) { shut(); const id = S.cur; return void post(`/meetings/${id}/versions/${d.v}/restore`).then(r => { if (r && S.cur === id) load(id); }); }
   if (d.a) return DO[d.a]?.(b);
-  if (d.m) { const hit = S.hits?.find(h => h.meeting.id === d.m); return d.m === S.cur && !hit ? show('meeting') : open(d.m, hit?.lines[0]); }
+  if (d.m && (e.metaKey || e.shiftKey)) return pick(d.m, e.shiftKey);
+  if (d.m) { unpick(); S.anchor = d.m; const hit = S.hits?.find(h => h.meeting.id === d.m); return d.m === S.cur && !hit ? show('meeting') : open(d.m, hit?.lines[0]); }
   if (d.x) { S.exp[d.x] = !S.exp[d.x]; b.setAttribute('aria-checked', S.exp[d.x]); if (d.x === 'details') lookUp(); return; }
   if (d.pal) { look({palette: d.pal, lang: LANG}); return post('/look', {palette: d.pal}); }
   if (d.lang) { $$('#lang button').forEach(x => x.setAttribute('aria-pressed', x === b)); drawSeg(); return void setTimeout(() => post('/look', {lang: d.lang}), still.matches ? 0 : 260); }
@@ -885,6 +956,11 @@ document.addEventListener('click', e => {
   if (t.closest('[data-e]')) return;
   const l = t.closest('.l[data-l]');
   if (l && audio.src && S.m.lines[+l.dataset.l].start != null) { seek(S.m.lines[+l.dataset.l].start); if (audio.paused) togglePlay(); }
+});
+document.addEventListener('contextmenu', e => {
+  const id = e.target.closest('.m')?.dataset.m;
+  if (id || e.target.closest('#ctx')) e.preventDefault();
+  if (id) context(e, id);
 });
 document.addEventListener('input', e => {
   if (e.target.id === 'q') search(e.target.value.trim());
@@ -954,7 +1030,8 @@ document.addEventListener('keydown', e => {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Meta') saveTyped();                      // ⌘Q may be next
   const t = e.target, dialogOpen = !$('#veil').classList.contains('off');
-  if (e.key === 'Escape') { if (dialogOpen) { if (!mustAnswer()) undialog(); } else if (t.id === 'q' && S.q) { t.value = ''; search(''); } else { shut(); t.blur?.(); } return; }
+  if (e.key === 'Escape') { if (dialogOpen) { if (!mustAnswer()) undialog(); } else if (t.id === 'q' && S.q) { t.value = ''; search(''); } else if ($('#ctx').classList.contains('off') && S.picked.size) unpick(); else { shut(); t.blur?.(); } return; }
+  if (['Backspace', 'Delete'].includes(e.key) && S.picked.size && !dialogOpen && !t.isContentEditable && t.tagName !== 'INPUT') { e.preventDefault(); return askDelete([...S.picked]); }
   if (e.key === 'Enter' && (t.dataset?.e || t.id === 'title')) { e.preventDefault(); return t.blur(); }
   if (e.key === 'Tab' && dialogOpen) {        // focus stays in the dialog
     const all = [...$('#dlg').querySelectorAll('button,input,select,a')], i = all.indexOf(document.activeElement), next = all[(i + (e.shiftKey ? -1 : 1) + all.length) % all.length];
@@ -1019,7 +1096,9 @@ const ON = {
     const e = $(`.m[data-m="${id}"]`), go = () => {
       S.list = S.list.filter(m => m.id !== id);
       if (S.hits) S.hits = S.hits.filter(h => h.meeting.id !== id);
-      if (S.cur === id) load(S.list[Math.min(i, S.list.length - 1)]?.id || null);
+      going.delete(id);
+      const near = S.list.slice(i).concat(S.list.slice(0, i).reverse()).find(m => !going.has(m.id));
+      if (S.cur === id) load(near?.id || null);
       drawList();
     };
     e ? anim(e, [{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'translateX(-26px)'}], {duration: 220, fill: 'both'}).finished.then(go) : go();

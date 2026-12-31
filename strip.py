@@ -259,16 +259,19 @@ class _Strip(NSObject):
     def place(self):
         """On the notch, or where it was last time if that is still on a screen."""
         at = self.notch() if self.notched else None
-        if at:
-            return self.window.setFrameOrigin_(AppKit.NSMakePoint(at["middle"] - WIDTH / 2, at["top"] - HEIGHT))
+        self.window.setFrameOrigin_(AppKit.NSMakePoint(at["middle"] - WIDTH / 2, at["top"] - HEIGHT) if at
+                                    else AppKit.NSMakePoint(*self.spot()))
+
+    @objc.python_method
+    def spot(self):
+        """Where the window goes when it is not on the notch."""
         if self.origin:
             x, y = self.origin
             if self.screen(x, y) is not None:
-                return self.window.setFrameOrigin_(AppKit.NSMakePoint(x, y))
+                return x, y
         s = AppKit.NSScreen.mainScreen() or AppKit.NSScreen.screens()[0]
         v = s.visibleFrame()
-        self.window.setFrameOrigin_(AppKit.NSMakePoint(
-            v.origin.x + (v.size.width - WIDTH) / 2, v.origin.y + BOTTOM_GAP))
+        return v.origin.x + (v.size.width - WIDTH) / 2, v.origin.y + BOTTOM_GAP
 
     @objc.python_method
     def show(self):
@@ -308,6 +311,18 @@ def create(url, on_moved, on_opened, origin=None):
         except Exception:
             log.exception("the recorder strip could not be created")
     AppHelper.callAfter(_do)
+
+
+def mouth(notched: bool):
+    """Where the main window disappears into the strip that is about to show:
+    (x, y, width, is it the notch) on the screen. *notched*: the user has it there."""
+    if _strip is None:
+        return None
+    at = _strip.notch() if notched else None
+    if at:
+        return at["middle"], at["top"] - 6, at["w"] * 0.65, True
+    x, y = _strip.spot()
+    return x + WIDTH / 2, y + BASE, 120, False
 
 
 def show(on: bool):

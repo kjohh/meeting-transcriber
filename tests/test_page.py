@@ -378,6 +378,30 @@ class Live(PageCase, FakeDevices):
         self.click('[data-a="meeting"]')
         self.assertEqual(self.js("return document.querySelector('.m[aria-current=true]').dataset.m"), mid)
 
+    def test_thrown_away_right_after_the_end(self):
+        mid = self.running()
+        self.gate.clear()
+        self.talk()
+        self.click(f'.m[data-m="{mid}"]')
+        spin(0.3)
+        offered = lambda: "剛錄完的這場會自動存好" in self.bars()
+        self.assertFalse(offered())
+        stop = self.stop_in_background()
+        self.until(offered)
+        self.click(f'.m[data-m="{self.old}"]')          # about that one only
+        self.until(lambda: not offered())
+        self.click(f'.m[data-m="{mid}"]')
+        self.until(offered)
+        self.click('[data-a="drop"]')
+        self.until(f"return !document.querySelector('.m[data-m=\"{mid}\"]')")
+        self.until(lambda: self.lines() == ["0 old"])
+        self.assertEqual((offered(), os.listdir(self.trash)), (False, [mid]))
+        self.gate.set()
+        while stop.is_alive():
+            spin(0.05)
+        spin(0.3)
+        self.assertEqual(len(self.js("return [...document.querySelectorAll('.m')].map(e => e.dataset.m)")), 1)
+
     def test_the_end_does_not_interrupt_typing(self):
         self.running()
         self.js("document.hasFocus = () => true")       # in front, and not left with the cursor in it
@@ -387,6 +411,162 @@ class Live(PageCase, FakeDevices):
         spin(0.4)
         self.assertEqual(self.js("return document.activeElement.textContent"), "older")
         self.assertEqual(self.texts(self.old), ["older"])
+
+
+class List(PageCase):
+    """Right click, and picking several with Command or Shift."""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(5):
+            self.meeting("text %d" % i, title="M%d" % i, started="2026-01-0%dT10:00:00+08:00" % (i + 1))
+        self.open()
+        self.ids = list(self.js("return [...document.querySelectorAll('.m')].map(e => e.dataset.m)"))
+        self.assertEqual(len(self.ids), 5)
+        self.show(0)
+
+    def show(self, i):
+        self.press(i)
+        self.until(lambda: self.current() == self.ids[i])
+        spin(0.3)
+
+    def press(self, i, kind="click", **how):
+        self.js("""document.querySelector(s).dispatchEvent(new MouseEvent(kind,
+                   {bubbles: true, cancelable: true, clientX: 60, clientY: 200, ...how}))""",
+                s=f'.m[data-m="{self.ids[i]}"]', kind=kind, how=how)
+        spin(0.05)
+
+    def key(self, name):
+        self.js("document.body.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true}))", k=name)
+        spin(0.05)
+
+    def current(self):
+        return self.js("return document.querySelector('.m[aria-current=true]')?.dataset.m || ''")
+
+    def picked(self):
+        on = list(self.js("return [...document.querySelectorAll('.m.on')].map(e => e.dataset.m)"))
+        shown = self.js("const b = document.querySelector('#selbar'); return b.inert ? '' : b.querySelector('b').textContent")
+        self.assertEqual(shown, "已選 %d 場" % len(on) if on else "")
+        return [self.ids.index(i) for i in on]
+
+    def menu(self):
+        return list(self.js("""const c = document.querySelector('#ctx');
+            return c.classList.contains('off') ? [] : [...c.querySelectorAll('button:not(:disabled)')].map(e => e.dataset.c)"""))
+
+    def asked(self):
+        """The heading of the question on screen, or ""."""
+        return self.js("return document.querySelector('#veil').classList.contains('off') ? '' : document.querySelector('#dlg h2').textContent")
+
+    def yes(self):
+        self.click("#dlg .btn.d")
+
+    def left(self):
+        return [i for i, mid in enumerate(self.ids) if self.library.exists(mid)]
+
+    def test_command_adds_and_takes_away(self):
+        self.press(2, metaKey=True)
+        self.assertEqual(self.picked(), [0, 2])             # the one on screen counts
+        self.press(4, metaKey=True)
+        self.press(0, metaKey=True)
+        self.assertEqual(self.picked(), [2, 4])
+        self.assertEqual(self.current(), self.ids[0])       # nothing was opened
+
+    def test_shift_takes_all_between(self):
+        self.press(3, shiftKey=True)
+        self.assertEqual(self.picked(), [0, 1, 2, 3])
+        self.press(1, shiftKey=True)                        # still from the first one
+        self.assertEqual(self.picked(), [0, 1])
+
+    def test_a_click_or_escape_ends_it(self):
+        self.press(2, metaKey=True)
+        self.key("Escape")
+        self.assertEqual(self.picked(), [])
+        self.press(2, metaKey=True)
+        self.show(3)
+        self.assertEqual(self.picked(), [])
+        self.press(4, shiftKey=True)
+        self.assertEqual(self.picked(), [3, 4])
+        self.click('[data-a="unpick"]')
+        self.assertEqual(self.picked(), [])
+
+    def test_a_range_begins_at_the_one_on_screen(self):
+        """Also when the app went there by itself. Too many picked is too many deleted."""
+        self.show(2)
+        self.http.delete(f"/meetings/{self.ids[2]}")
+        self.until(lambda: self.current() == self.ids[3])
+        self.press(4, shiftKey=True)
+        self.assertEqual(self.picked(), [3, 4])
+        self.key("Escape")
+        self.press(0, metaKey=True)                         # and not at one taken back
+        self.key("Escape")
+        self.press(4, shiftKey=True)
+        self.assertEqual(self.picked(), [3, 4])
+
+    def test_only_those_in_the_list_are_picked(self):
+        self.press(1, metaKey=True)
+        self.press(3, metaKey=True)
+        self.assertEqual(self.picked(), [0, 1, 3])
+        self.js("const q = document.querySelector('#q'); q.value = 'M1'; q.dispatchEvent(new Event('input', {bubbles: true}))")
+        self.until(lambda: self.js("return document.querySelectorAll('.m').length") == 1)
+        self.assertEqual(self.picked(), [3])
+        self.key("Backspace")
+        self.yes()
+        self.until(lambda: self.left() == [0, 1, 2, 4])
+
+    def test_delete_several(self):
+        self.press(2, shiftKey=True)
+        self.key("Backspace")
+        self.assertIn("3", self.asked())
+        self.assertEqual(self.left(), [0, 1, 2, 3, 4])      # not before the answer
+        self.yes()
+        self.until(lambda: self.left() == [3, 4])
+        self.until(lambda: self.current() == self.ids[3])   # not one that was going too
+        self.until(lambda: self.lines() == ["0 text 1"])
+        self.assertEqual(self.picked(), [])
+        self.assertEqual(len(os.listdir(self.trash)), 3)
+
+    def test_the_delete_key_belongs_to_the_text_while_typing(self):
+        self.press(2, metaKey=True)
+        self.js("""const t = document.querySelector('#title'); t.focus();
+                   t.dispatchEvent(new KeyboardEvent('keydown', {key: 'Backspace', bubbles: true}))""")
+        self.assertEqual(self.asked(), "")
+
+    def test_one_still_being_transcribed_stays(self):
+        A._finishing.add(self.ids[1])
+        self.addCleanup(A._finishing.discard, self.ids[1])
+        A._broadcast_meeting(self.library.get(self.ids[1]))
+        spin(0.1)
+        self.press(1, "contextmenu")
+        self.assertNotIn("del", self.menu())
+        self.key("Escape")
+        self.press(2, shiftKey=True)
+        self.click('[data-a="delPicked"]')
+        self.assertIn("2", self.asked())
+        self.yes()
+        self.until(lambda: self.left() == [1, 3, 4])
+
+    def test_the_menu_of_one(self):
+        self.press(2, "contextmenu")
+        self.assertEqual(self.menu(), ["name", "export", "del"])    # no audio, nothing to transcribe
+        self.click('#ctx [data-c="name"]')
+        self.until("return document.activeElement.id === 'title'")
+        self.assertEqual((self.current(), self.menu()), (self.ids[2], []))
+        self.assertEqual(self.js("return document.activeElement.value"), "M2")
+        self.press(4, "contextmenu")
+        self.click('#ctx [data-c="del"]')
+        self.yes()
+        self.until(lambda: self.left() == [0, 1, 2, 3])
+        self.assertEqual(self.current(), self.ids[2])               # stays where it was
+
+    def test_the_menu_of_several(self):
+        self.press(2, metaKey=True)
+        self.press(3, "contextmenu")                        # not one of them: only this one
+        self.assertIn("name", self.menu())
+        self.press(2, "contextmenu")
+        self.assertEqual(self.menu(), ["del"])
+        self.click('#ctx [data-c="del"]')
+        self.yes()
+        self.until(lambda: self.left() == [1, 3, 4])
 
 
 class Player(PageCase):

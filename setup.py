@@ -85,6 +85,8 @@ OPTIONS = {
         "meetings",
         "speakers",
         "strip",
+        "swallow",
+        "Quartz",
         "WebKit",
     ],
     # Packages listed here are extracted as plain directories instead of being

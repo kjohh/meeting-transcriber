@@ -364,6 +364,7 @@ _mic_test_stream = None  # separate stream used by onboarding mic preview
 _device_lock = threading.Lock()
 _main_window = None      # pywebview window; set in __main__
 _on_language = None      # called with the new interface language; set in __main__
+_on_starting = None      # called when a recording is about to start (or fail to); set in __main__
 _on_recording = None     # called with True / False (and whether the window may go); set in __main__
 
 
@@ -509,6 +510,8 @@ def _append_line(text: str, tr: str = "", tag: str = "", ts: Optional[str] = Non
         end=None if end is None else round(end, 2), source=source)
     where = {}
     with _library.lock:
+        if meeting is not None and not _library.exists(meeting["id"]):
+            return      # deleted while this was being transcribed
         if meeting is not None:
             meeting["lines"].append(line)
             meeting["duration"] = max(meeting["duration"], line["end"] or 0.0)
@@ -944,7 +947,7 @@ def _unfinished() -> str:
         return "unsaved"
     if _recording:
         return "recording"
-    if _finishing:
+    if any(_library.exists(mid) for mid in list(_finishing)):   # not one thrown away
         return "finishing"
     if _uploading:
         return "uploading"
@@ -2029,6 +2032,8 @@ def _end_session(session: Session):
     m, track = session.meeting, session.track
     track.closed.wait(5)
     with _library.lock:
+        if not _library.exists(m["id"]):
+            return      # the user didn't want it
         if not m["lines"] and track.seconds < 1.0:
             # Started and stopped by mistake: nothing was recorded.
             meeting_audio.discard(_library, m["id"])
@@ -2207,6 +2212,8 @@ def route_start():
         log.info("start: local model %s%s", alias, " (bundled fallback)" if using_fallback else "")
     if not os.path.exists(BINARY):
         return jsonify({"ok": False, "error": "找不到音訊擷取元件，請重新安裝 App。"})
+    if _on_starting is not None and not _recording:
+        _on_starting()
 
     with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
         last = _session if not _recording else None
@@ -2871,9 +2878,10 @@ def route_meeting_rename(mid):
 
 @app.route("/meetings/<mid>", methods=["DELETE"])
 def route_meeting_delete(mid):
-    """Move a meeting, audio included, to the Trash."""
+    """Move a meeting, audio included, to the Trash. One that has just been
+    stopped can go too: what is left of it is then not transcribed any more."""
     with _library.lock:
-        if (busy := _busy(mid)) is not None:
+        if _meeting_state(mid) != "finishing" and (busy := _busy(mid)) is not None:
             return busy
         shown = next((m for m in _view if m["id"] == mid), None)
         try:
@@ -4408,7 +4416,8 @@ def _transcribe_consumer(api_key: str):
             continue
         audio, reason, started, info = item
         try:
-            _transcribe(audio, _session_key or api_key, reason, started, info)
+            if info is None or _library.exists(info.session.meeting["id"]):
+                _transcribe(audio, _session_key or api_key, reason, started, info)
             _broadcast("queue", _transcribe_queue.qsize())
         except Exception as e:
             print(f"transcribe failed: {e}", file=sys.stderr)
@@ -5555,7 +5564,10 @@ if __name__ == "__main__":
     import mainwindow
 
     def _dress():
-        mainwindow.dress(window.native, on_away=lambda _away: _which_window())
+        with open(os.path.join(_resource_dir(), "static", "swallow.html"), encoding="utf-8") as f:
+            page = f.read()
+        mainwindow.dress(window.native, on_away=lambda _away: _which_window(),
+                         mouth=lambda: strip.mouth(load_strip()["mode"] == "notch"), page=page)
     window.events.before_show += _dress
 
     def _words():           # there from here on, and not handed out yet
@@ -5586,6 +5598,8 @@ if __name__ == "__main__":
                 recording_now["activity"] = None
             if on and tuck:
                 mainwindow.tuck()
+            else:
+                mainwindow.stay()
             _which_window()
         AppHelper.callAfter(_do)
 
@@ -5605,6 +5619,10 @@ if __name__ == "__main__":
                      on_moved=lambda origin: _save_setting("strip_origin", origin),
                      on_opened=_front, origin=_read_config().get("strip_origin"))
     _on_recording = _recording_changed
+
+    def _on_starting():
+        from PyObjCTools import AppHelper
+        AppHelper.callAfter(mainwindow.prepare)
 
     # ── Native menus + keyboard shortcuts ──
     # pywebview's MenuAction has no shortcut support, so the key equivalents

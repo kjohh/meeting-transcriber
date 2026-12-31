@@ -23,8 +23,10 @@ calendar_events.py                         ← 讀 macOS 行事曆：挑出跟�
 speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
 mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
 strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
+swallow.py                                 ← 開始錄音時主視窗被吸進瀏海（或那一條）：全螢幕的透明視窗，播完就關
 static/index.html、app.css、app.js         ← 主視窗
 static/strip.html                          ← 那一條的頁面
+static/swallow.html                        ← 吸進去的動畫（WebGL），整頁內嵌載入，不經過伺服器
 static/aurora.js                           ← 兩個視窗共用：配色、WebGL 漸層與聲波
 static/text.js                             ← 介面上所有的字，中英各一套；伺服器回的中文訊息也在這裡對照英文
 setup.py                                   ← py2app 打包設定
@@ -48,6 +50,7 @@ tests/test_tap.py                          ← 編譯 helper 裡不碰裝置的�
 tests/test_store.py                        ← 不能掉資料的情況：磁碟滿、斷電後壞掉的檔案、開了第二份 App、還在忙就結束
 tests/test_page.py（_page.py 是共用工具）  ← 真的頁面接真的伺服器，用一個從不顯示的視窗裡的 WKWebView 跑
 tests/test_strip.py                        ← 那一條放開時會不會吸到瀏海
+tests/test_swallow.py                      ← 吸進去的動畫每一刻的位置、原生視窗的先後、失敗時改成淡出（視窗是真的，但什麼都看不到）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
@@ -84,7 +87,16 @@ coreaudio_tap ─────┘                                                
 ### 介面
 
 - **兩個視窗**：主視窗（pywebview）和開會時的那一條（`strip.py`）。兩邊各自連 `/events`，狀態以伺服器為準，互相不直接講話。
-- **兩個視窗只出現一個**：開始錄音時主視窗淡出，再用 `NSApp.hide_` 收起（跟 ⌘H 一樣，焦點回到會議，Dock 和 ⌘Tab 叫得回來），那一條設 `canHide = False` 所以留著。規則只有一條：錄音中而且主視窗不在，才顯示那一條（`app.py` 的 `_which_window()`）。例外：沒有系統音權限時主視窗不收，因為警示和「打開系統設定」在上面。錄音期間持有 `NSProcessInfo` activity，免得收起的 App 被 App Nap 拖慢。
+- **兩個視窗只出現一個**：開始錄音時主視窗被吸進瀏海（見下一條），再用 `NSApp.hide_` 收起（跟 ⌘H 一樣，焦點回到會議，Dock 和 ⌘Tab 叫得回來），那一條設 `canHide = False` 所以留著。規則只有一條：錄音中而且主視窗不在，才顯示那一條（`app.py` 的 `_which_window()`）。例外：沒有系統音權限時主視窗不收，因為警示和「打開系統設定」在上面。錄音期間持有 `NSProcessInfo` activity，免得收起的 App 被 App Nap 拖慢。
+- **吸進瀏海**（`swallow.py`、`swallow.html`）：macOS 不能扭曲別的視窗，所以是拿主視窗的截圖，在一個全螢幕、透明、點得穿的視窗裡播，同時把主視窗變透明。
+  - 截圖要約 0.1 秒，所以 `/start` 一開始就先準備（`_on_starting`），錄音跑起來才播。錄音不等它。超過 1 秒的截圖會重拍。
+  - 順序：`shown`（截圖蓋住了，主視窗才變透明）→ `inside`（播到 62%，App 收起，那一條出現）→ `done`。時間點由頁面回報，不要用計時器：背景的 App 計時器會慢 0.15 秒。
+  - 任何一步不行就照舊淡出：0.4 秒內沒準備好、沒有 WebGL、螢幕睡著、系統設定減少動態效果。
+  - **macOS 呼叫的函式裡，例外跑出去會讓整個 App 結束，錄音也沒了**，所以都要經過 `_safe`（`mainwindow.py` 也有一個）。連要去哪裡都問不到時（例如沒有螢幕）也是淡出。
+  - 播到一半錄音就停了，要呼叫 `mainwindow.stay()`：主視窗這時可能已經透明，而那一條不會出現，不叫回來就兩個都看不到。
+  - 目的地是瀏海時尾端變黑，是浮動的那一條時變淡。不在同一個螢幕就吸向那一邊的邊緣。
+- **會議清單**：右鍵選單、⌘ 加選、Shift 選一段（`pick()`），正在看的那一場算第一個，App 自己換過去的也算（`load()` 會設 `S.anchor`）。清單上看不到的不能留在選取裡，不然會刪到使用者沒看到的。有選取時 Delete 鍵和左下角都是刪除，會問一次。正在錄音或轉錄的不能刪，會留著並說明。刪掉正在看的那場後，跳到最近一場沒有要刪的（`going`）。
+- **不要這場**：錄音中不放刪除按鈕（容易誤按，那一條也放不下）。結束後會議上方有一分鐘的「不要這場」，不用等轉完，也不再問，刪掉的在垃圾桶。伺服器對收尾中的會議只開放 `DELETE`：還沒轉的段落直接跳過，正在轉的那段轉完就丟，靠 `_library.exists()` 判斷，不另外記狀態。
 - **沒有標題列**（`mainwindow.py`）：pywebview 會把標題列塗成灰色，而頁面延伸到頂之後，那一塊的點擊全被 WKWebView 收走，macOS 不會開始拖動。所以灰色要自己清掉，拖動由頁面判斷（`app.js` 的 `empty()`：空白處按住移動 3px 以上）再交給 `performWindowDragWithEvent_`。空的 NSToolbar 只是為了把紅綠燈往內移，全螢幕時要藏起來。新增的可點元件如果不是 button、input 這類，要加進 `empty()` 的排除清單。
 - **那一條為什麼不用 pywebview 開**：它要蓋在全螢幕的會議上、點它不能把 App 叫到前面、沒畫東西的地方要讓點擊穿過去。非作用中 App 的 WKWebView 收不到 hover，所以由原生 timer 比對滑鼠位置，再呼叫頁面的 `hover()` 和 `point()`；按鈕的滑過樣式寫在 `.over`，寫 `:hover` 不會生效。頁面用 `{kind: 'area'}` 回報哪一塊算是那一條。
 - **三種顯示方式**（`strip.html` 的 `style` 是使用者最後用的，`now` 是這個螢幕上實際的樣子）：`notch` 貼瀏海（預設）、`time` 只有時間、`caption` 字幕。改了就 `POST /strip` 存起來，下次一樣；設定頁改的走 SSE `strip` 過來。沒有瀏海的螢幕，`notch` 會變成 `time`，但設定不動，接回來就恢復。三種共用一個視窗：頁面送 `{kind: 'place', notch}`，`strip.py` 才搬視窗；`#one` 和 `#log` 也是搬過去共用，不要做兩份。
