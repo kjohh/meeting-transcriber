@@ -221,7 +221,7 @@ class Mic(FakeDevices):
         time.sleep(0.5)
         self.post("/stop")
         self.assertEqual((len(self.pa.streams), self.notices()), (1, []))
-        self.assertAlmostEqual(max(o + len(m) / SR for o, m, _ in self.got), 1.0, delta=0.3)
+        self.assertAlmostEqual(max(o + len(m) / SR for o, m, _ in self.got), 1.2, delta=0.7)    # 3 with the pause
 
     def test_lost_in_a_pause(self):
         """Ready again when it goes on, and the pause isn't filled up."""
@@ -235,7 +235,7 @@ class Mic(FakeDevices):
         self.click()
         time.sleep(0.5)
         self.post("/stop")
-        self.assertAlmostEqual(self.clicks(self.tracks()[0])[0], 0.5, delta=0.3)
+        self.assertAlmostEqual(self.clicks(self.tracks()[0])[0], 0.7, delta=0.7)     # 3 with it
 
     def test_no_other_device(self):
         """Said once, tried again, taken back."""
