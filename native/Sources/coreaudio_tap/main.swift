@@ -159,7 +159,7 @@ final class SystemAudioTap {
     private var tapID = unknownObject
     private var aggregateID = unknownObject
     private var procID: AudioDeviceIOProcID?
-    private var converter: AVAudioConverter?
+    private var converter: Converter?
     private var sourceFormat: AVAudioFormat?
     private let ioQueue = DispatchQueue(label: "coreaudio_tap.io", qos: .userInitiated)
     // Everything that starts or stops the devices runs here, never on ioQueue:
@@ -193,10 +193,6 @@ final class SystemAudioTap {
     private var proven = false
     private var patience = 5.0
     static let stallAfter = 3.0, maxStalls = 3
-
-    private let targetFormat = AVAudioFormat(
-        commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false
-    )!
 
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
@@ -260,7 +256,7 @@ final class SystemAudioTap {
         }
         rate = asbd.mSampleRate
         sourceFormat = fmt
-        converter = AVAudioConverter(from: fmt, to: targetFormat)
+        converter = Converter(from: fmt)
         began = now
         heard = Heard(announced: heard.announced, sound: began, end: heard.end)
 
@@ -390,19 +386,7 @@ final class SystemAudioTap {
         guard let inBuf = AVAudioPCMBuffer(pcmFormat: src, bufferListNoCopy: input, deallocator: nil),
               inBuf.frameLength > 0 else { return }
 
-        let outCapacity = AVAudioFrameCount(
-            Double(inBuf.frameLength) * targetFormat.sampleRate / src.sampleRate + 1
-        )
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
-
-        var consumed = false
-        conv.convert(to: outBuf, error: nil) { _, status in
-            if consumed { status.pointee = .noDataNow; return nil }
-            consumed = true
-            status.pointee = .haveData
-            return inBuf
-        }
-        guard outBuf.frameLength > 0, let ch = outBuf.floatChannelData else { return }
+        guard let outBuf = conv.convert(inBuf), let ch = outBuf.floatChannelData else { return }
 
         let t = now, count = Int(outBuf.frameLength)
         var peak: Float = 0
@@ -411,7 +395,7 @@ final class SystemAudioTap {
             heard.first = t
             // After a rebuild: silence for what was missed, so this stays in
             // step with the microphone.
-            let gap = heard.end > 0 ? Int((t - heard.end) * targetFormat.sampleRate) - count : 0
+            let gap = heard.end > 0 ? Int((t - heard.end) * Converter.format.sampleRate) - count : 0
             if gap > 0 { write([Float](repeating: 0, count: gap), gap) }
         } else {
             heard.frames += Int(inBuf.frameLength)

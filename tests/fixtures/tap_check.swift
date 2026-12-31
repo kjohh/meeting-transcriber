@@ -1,0 +1,60 @@
+// Runs the parts of the capture helper that need no audio device, and prints
+// what came out as "name value" lines for tests/test_tap.py. Built from there
+// together with Convert.swift.
+import AVFoundation
+
+@main struct Check {
+    static func main() {
+        // ── Converter: a 440 Hz tone, 5 s, in buffers whose memory is reused
+        // for something else right after each call, as Core Audio does.
+        func run(_ rate: Double, _ frames: Int, _ left: Float, _ right: Float) -> [Float] {
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8,
+                mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+            let source = AVAudioFormat(streamDescription: &asbd)!, converter = Converter(from: source)!
+            let data = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
+            var n = 0, out: [Float] = []
+            for _ in 0..<Int(5 * rate) / frames {
+                for i in 0..<frames {
+                    let v = Float(sin(2 * .pi * 440 * Double(n) / rate))
+                    (data[i * 2], data[i * 2 + 1]) = (v * left, v * right)
+                    n += 1
+                }
+                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                    mNumberChannels: 2, mDataByteSize: UInt32(frames * 8), mData: data))
+                let input = AVAudioPCMBuffer(pcmFormat: source, bufferListNoCopy: &list, deallocator: nil)!
+                if let b = converter.convert(input) {
+                    out += UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength))
+                }
+                for i in 0..<frames * 2 { data[i] = 9 }
+            }
+            return out
+        }
+        func rms(_ x: some Collection<Float>) -> Float { (x.reduce(0) { $0 + $1 * $1 } / Float(x.count)).squareRoot() }
+
+        /// What is left of *x* without its 440 Hz, in dB below it.
+        func dirt(_ x: [Float]) -> Float {
+            let x = Array(x[1600..<(1600 + 64000)])     // whole periods
+            var (s, c) = (0.0, 0.0)
+            for (i, v) in x.enumerated() {
+                let p = 2 * .pi * 440 * Double(i) / 16000
+                s += Double(v) * sin(p) / 32000; c += Double(v) * cos(p) / 32000
+            }
+            let rest = x.enumerated().map { i, v -> Float in
+                let p = 2 * .pi * 440 * Double(i) / 16000
+                return v - Float(s * sin(p) + c * cos(p))
+            }
+            return 20 * log10(rms(rest) / rms(x))
+        }
+        print("left", rms(run(48000, 512, 1, 0)))
+        print("right", rms(run(48000, 512, 0, 1)))
+        print("both", rms(run(48000, 512, 1, 1)))
+        for rate in [8000.0, 16000, 24000, 44100, 48000, 88200, 96000, 192000] {
+            for frames in [160, 471, 480, 512, 940, 1024] {
+                let out = run(rate, frames, 0.5, 0.5)
+                print("tone/\(Int(rate))/\(frames)", dirt(out), Double(out.count) / 80000)
+            }
+        }
+    }
+}
