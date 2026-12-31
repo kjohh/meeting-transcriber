@@ -1835,6 +1835,10 @@ class ChunkInfo:
     offset: float           # seconds on the meeting's timeline of its first sample
     mic: np.ndarray
     sys: np.ndarray
+    # As they were when it was spoken; the user may have changed them since.
+    # "": as they are now.
+    language: str = ""
+    backend: str = ""
 
 
 _session: Optional[Session] = None
@@ -2034,9 +2038,11 @@ def route_start():
 
     with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
         last = _session if not _recording else None
-    if last and (last.meeting["language"], last.meeting["backend"]) != (language, backend):
+    if last and ((last.meeting["language"], last.meeting["backend"]) != (language, backend)
+                 or backend == "local" and last.meeting["model"] != alias):
         # Its last chunks need the old language and model: let them finish
         # before both change. With the same settings there is no need to wait.
+        # (Same language, other model: a better one has just been downloaded.)
         last.wait_drained()
 
     with _lifecycle_lock:
@@ -2189,7 +2195,7 @@ def _flush_pending_audio(session: Optional[Session] = None, track: Optional[Reco
     audio = _mix_buffers(sa, ma)
     if len(audio) > SAMPLE_RATE // 2:
         _queue_chunk(audio, "flush", "flush chunk", time.time() - len(audio) / SAMPLE_RATE,
-                     ChunkInfo(session, offset, ma, sa) if session else None)
+                     ChunkInfo(session, offset, ma, sa, _language, _backend) if session else None)
 
 
 @app.route("/stop", methods=["POST"])
@@ -2467,9 +2473,12 @@ def route_language():
     lang = (request.json or {}).get("language", "auto")
     if lang not in ("auto", "zh", "en"):
         return jsonify({"ok": False, "error": "bad language"})
-    if _recording and _backend == "local" and lang != _language:
-        return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
-    _language = lang
+    # A /stop under way is still cutting its last chunk, which takes note of
+    # the language it was spoken in (ChunkInfo).
+    with _lifecycle_lock:
+        if _recording and _backend == "local" and lang != _language:
+            return jsonify({"ok": False, "error": "本機模式錄音中無法切換語言，請結束這場會議再切換。"})
+        _language = lang
     _save_setting("language", lang)
     return jsonify({"ok": True, "language": lang})
 
@@ -3276,7 +3285,7 @@ def _build_prompt(vocab: str) -> str:
         parts.append(chain)
     if vocab:
         parts.append(vocab)
-    if _language == "zh":
+    if _spoken == "zh":
         parts.append(_BILINGUAL_PROMPT)
     prompt = " ".join(parts).strip()
     if len(prompt) > PROMPT_MAX_CHARS:
@@ -3793,7 +3802,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
 
         n = len(mixed)
         _queue_chunk(mixed, reason, "chunk", started,
-                     ChunkInfo(session, offset, ma[:n], sa[:n]) if session else None)
+                     ChunkInfo(session, offset, ma[:n], sa[:n], _language, _backend) if session else None)
         _broadcast("queue", _transcribe_queue.qsize())
 
 
@@ -4027,16 +4036,23 @@ def _hear(info: Optional[ChunkInfo]) -> Optional[speakers.Activity]:
         return None
 
 
+# Language of the chunk being transcribed. Only _transcribe sets it, and only the
+# one consumer thread is ever in there. Not _language: that is for what is being
+# recorded, or for the next recording, while the last chunks still wait.
+_spoken = "zh"
+
+
 def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
                 info: Optional[ChunkInfo] = None):
     """Transcribe *audio*, dispatching to cloud (Groq) or local (whisper.cpp)
-    based on `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
+    as the chunk says, or else `_backend`. *reason* is the chunk cut type ('cap' keeps a seam
     overlap → boundary dedup runs; everything else has no seam). *started* is
     the epoch time of the first sample; a line is stamped with the moment
     speech begins, not with when its transcription happens to run. A chunk
     becomes one line, or several when the speaker changes in it."""
-    global _transcribing
+    global _transcribing, _spoken
 
+    _spoken = info and info.language or _language
     act = _hear(info)
     # Whisper makes text up when there is nothing to transcribe (it can even
     # print its own prompt), so a chunk without speech is never sent.
@@ -4069,7 +4085,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
     prompt = _build_prompt(vocab)
 
     try:
-        if _backend == "local":
+        if (info and info.backend or _backend) == "local":
             tr = _transcribe_local(audio, prompt)
         else:
             tr = _transcribe_cloud(audio, api_key, prompt)
@@ -4077,7 +4093,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
         # Whether there is anything real in the chunk is judged on all of it,
         # before it is split: a short answer that would look like a stock
         # phrase on its own ("OK.") is fine inside a conversation.
-        text = _drop_hallucinations((tr.text or "").strip(), _language)
+        text = _drop_hallucinations((tr.text or "").strip(), _spoken)
         if text and _is_loop_hallucination(text):
             # The whole chunk is a repetition-loop hallucination (e.g. the
             # classic "…用途,…用途,…用途" on near-silent audio). Drop it entirely
@@ -4096,7 +4112,7 @@ def _transcribe(audio: np.ndarray, api_key: str, reason: str, started: float,
             else:
                 for run in runs:
                     run.text = _NONSPEECH_MARK_RE.sub('', run.text)
-                    if _language == "en":
+                    if _spoken == "en":
                         run.text = _strip_cjk_drift(run.text)
                 runs = [run for run in runs if not _is_boilerplate(run.text.strip())]
             lines = []
@@ -4180,8 +4196,8 @@ def _transcribe_cloud(audio: np.ndarray, api_key: str, prompt: str) -> Transcrip
             wf.writeframes((audio * 32767).astype(np.int16).tobytes())
 
         kwargs: dict = dict(model=load_cloud_model(), response_format="verbose_json")
-        if _language != "auto":
-            kwargs["language"] = _language
+        if _spoken != "auto":
+            kwargs["language"] = _spoken
         if prompt:
             kwargs["prompt"] = prompt
 
@@ -4200,7 +4216,7 @@ def _transcribe_local(audio: np.ndarray, prompt: str) -> Transcript:
     worker = _local_worker
     if worker is None:
         raise RuntimeError("Local worker not started — was /start called with backend=local?")
-    return worker.transcribe(audio, _language, prompt)
+    return worker.transcribe(audio, _spoken, prompt)
 
 
 # ─── Upload (whole-file) transcription ──────────────────────────────────────────
@@ -4411,27 +4427,45 @@ class StoredMixer:
         return out / peak if peak > 1.0 else out
 
 
+def _worker_wanted() -> bool:
+    """Does a recording need the local worker: one that is running, or one
+    whose last chunks are still being transcribed? Hold _lifecycle_lock: /stop
+    has ended the one a moment before it notes the other."""
+    return _backend == "local" and bool(_recording or _finishing)
+
+
+def _worker_for_file(language: str) -> Optional["LocalWhisperWorker"]:
+    """The worker with the model for *language*, or None while a recording
+    needs it. In one step, or a recording could start between looking and
+    changing the model, and get the wrong one."""
+    with _lifecycle_lock:
+        if _worker_wanted():
+            return None
+        _, model_path = resolve_local_model(language)
+        if model_path is None:
+            raise RuntimeError("找不到語音模型，請重新安裝 App。")
+        return _ensure_local_worker(model_path)
+
+
 def _transcribe_when_free(audio: np.ndarray, language: str, prompt: str, cancelled, on_wait) -> Transcript:
     """Local transcription for a file. There is one local worker and a live
-    recording comes first: wait while one is running, and if one starts in the
+    recording comes first: wait while it needs it, and if one starts in the
     middle and takes the worker away (another model), do this piece again."""
     while True:
         waited = False
-        while _recording and _backend == "local":
+        while (worker := _worker_for_file(language)) is None:
             if cancelled():
                 raise Cancelled()
             if not waited:
                 on_wait()
                 waited = True
             time.sleep(0.5)
-        _, model_path = resolve_local_model(language)
-        if model_path is None:
-            raise RuntimeError("找不到語音模型，請重新安裝 App。")
         try:
-            return _ensure_local_worker(model_path).transcribe(audio, language, prompt)
+            return worker.transcribe(audio, language, prompt)
         except RuntimeError:
-            if not (_recording and _backend == "local"):
-                raise
+            with _lifecycle_lock:
+                if not _worker_wanted():
+                    raise
 
 
 LINE_SECONDS = CHUNK_DURATION     # a line of a file is at most about this long

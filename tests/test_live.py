@@ -27,6 +27,7 @@ class FakeDevices(AppCase):
             return A._whole(f"chunk {len(self.heard)}", len(audio) / SR)
 
         speech = lambda audio: np.ones(max(1, len(audio) // 512), bool)
+        self.real_local = A._transcribe_local
         for name, value in {
             "_transcribe_local": decode, "_speech_frames": speech,
             "_ensure_local_worker": lambda path: None, "_system_audio_permission": lambda: "denied",
@@ -112,6 +113,84 @@ class Stopping(FakeDevices):
         self.assertEqual((A._recording, A._language), (True, "zh"))
         self.assertEqual([l["text"] for l in self.on_disk(first)["lines"]], ["chunk 1"])
         self.post("/stop")
+
+    def test_a_better_model_waits_for_the_last_chunks(self):
+        """Same language, but its model has been downloaded meanwhile: loading
+        that ends the one the last chunks are being transcribed with."""
+        first = self.start()
+        self.talk()
+        stop = self.stop_in_background()
+        self.wait(lambda: self.state(first) == "finishing")
+        loaded = mock.Mock()
+        with mock.patch.object(A, "resolve_local_model", lambda lang: ("breeze-q8", "better")), \
+                mock.patch.object(A, "_ensure_local_worker", loaded):
+            t = threading.Thread(target=self.start, daemon=True)
+            t.start()
+            time.sleep(0.3)
+            self.assertEqual((A._recording, loaded.called), (False, False))
+            self.gate.set()
+            t.join(10)
+            stop.join(10)
+        loaded.assert_called_once_with("better")
+        self.assertEqual([l["text"] for l in self.on_disk(first)["lines"]], ["chunk 1"])
+        self.post("/stop")
+
+    def test_a_language_chosen_after_the_end_is_for_the_next(self):
+        used = []
+
+        class Worker:
+            def transcribe(_, audio, language, prompt):
+                self.gate.wait(20)
+                used.append((language, A._BILINGUAL_PROMPT in prompt))
+                return A._whole("OK then.", len(audio) / SR)
+
+        with mock.patch.object(A, "_transcribe_local", self.real_local), mock.patch.object(A, "_local_worker", Worker()):
+            self.start()
+            self.talk()
+            stop = self.stop_in_background()
+            self.wait(lambda: not A._recording)         # not yet cut into a chunk
+            self.post("/language", language="zh")
+            self.gate.set()
+            stop.join(10)
+        self.assertEqual(used, [("en", False)])
+        self.assertEqual((A._language, A.load_language()), ("zh", "zh"))
+
+    def test_a_chunk_of_the_cloud_keeps_its_language(self):
+        """There it can be changed during the recording, with chunks waiting."""
+        used, transcript = [], A._whole("Fine.", 2.0)
+        with mock.patch.object(A, "_transcribe_cloud", lambda *a: used.append(A._spoken) or transcript), \
+                mock.patch.object(A, "_transcribe_local", side_effect=AssertionError):
+            m = self.library.create()
+            session = A.Session(m, A.RecordingTrack(), A.speakers.SourceLabeler(A._speech_frames))
+            some = noise(2, -25)
+            for language in ("zh", "en"):
+                A._transcribe(some, "k", "pause", time.time(), A.ChunkInfo(session, 0.0, some, some, language, "cloud"))
+        self.assertEqual(used, ["zh", "en"])
+
+    def test_a_file_waits_for_the_last_chunks_too(self):
+        """It may need another model, and loading that ends the worker."""
+        first = self.start()
+        self.talk()
+        loaded, waited = [], threading.Event()
+
+        class Worker:
+            transcribe = lambda *_: A._whole("from the file", 1.0)
+
+        with mock.patch.object(A, "_ensure_local_worker", lambda path: loaded.append(path) or Worker()):
+            job = threading.Thread(target=A._transcribe_when_free, daemon=True,
+                                   args=(silence(1), "zh", "", lambda: False, waited.set))
+            job.start()
+            waited.wait(5)
+            slow = A._stop_caffeinate
+            with mock.patch.object(A, "_stop_caffeinate", lambda: (time.sleep(0.7), slow())):   # inside /stop
+                stop = self.stop_in_background()
+                self.wait(lambda: self.state(first) == "finishing")
+            time.sleep(0.7)
+            self.assertEqual(loaded, [])
+            self.gate.set()
+            stop.join(10)
+            job.join(10)
+        self.assertEqual(len(loaded), 1)
 
     def test_consumer_that_has_left_is_replaced(self):
         self.gate.set()
