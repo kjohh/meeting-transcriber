@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<!-- The main window goes into the notch (or the strip) when a recording begins.
+     See swallow.py, which calls take() and go(). -->
+<html><head><meta charset="utf-8"><style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+canvas { display: block; width: 100vw; height: 100vh; }
+</style></head><body><canvas></canvas><script>
+const tell = kind => webkit.messageHandlers.swallow.postMessage(kind);
+const picture = document.createElement('canvas');
+
+/* *shot*: the page, as base64. The traffic lights ([x, y, size, color]) are not
+   part of it, so they are painted on; *w* is the width all this is measured in. */
+async function take(shot, w, lights) {
+  const image = new Image();
+  image.src = 'data:image/jpeg;base64,' + shot;
+  await image.decode();
+  picture.width = image.naturalWidth; picture.height = image.naturalHeight;
+  const c = picture.getContext('2d'), k = image.naturalWidth / w;
+  c.drawImage(image, 0, 0);
+  for (const [x, y, size, color] of lights) {
+    c.beginPath(); c.arc((x + size / 2) * k, (y + size / 2) * k, size / 2 * k, 0, 7);
+    c.fillStyle = color; c.fill();
+  }
+}
+
+/* Tells "shown" once the picture covers the window, "inside" when *most* of the
+   time is over and "done" when nothing is left. */
+function go(win, hole, ms, most) {
+  const draw = swallow(win, hole);
+  if (!draw) return tell('failed');
+  draw(0);
+  requestAnimationFrame(() => requestAnimationFrame(began => {     // the first one is on screen by now
+    tell('shown');
+    let inside = false;
+    const step = now => {
+      const t = Math.min(1, Math.max(0, (now - began) / ms));
+      draw(t);
+      if (t >= most && !inside) { inside = true; tell('inside'); }
+      if (t < 1) requestAnimationFrame(step); else tell('done');
+    };
+    requestAnimationFrame(step);
+  }));
+}
+
+/* A picture of the window on a fine mesh. Each point is drawn in by how near it
+   is to the hole, so that the near edge runs ahead like a liquid.
+   swallow({x, y, w, h} of the window, {x, y, w, dark} of the hole) → draw(t), t
+   from 0 to 1, or null without WebGL. dark: the notch; otherwise it fades. */
+function swallow(win, hole) {
+  const canvas = document.querySelector('canvas'), dpr = Math.min(2, devicePixelRatio || 1), W = innerWidth, H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const gl = canvas.getContext('webgl', {alpha: true, premultipliedAlpha: true, antialias: true});
+  if (!gl) return null;
+  const vs = `
+attribute vec2 a; uniform vec4 win; uniform vec3 hole; uniform vec2 view; uniform float t, far;
+varying vec2 uv; varying float near, gone;
+void main() {
+  uv = a;
+  vec2 p = win.xy + a * win.zw, h = hole.xy;
+  float d = length((p - h) * vec2(.62, 1.)) / far;            // 0 at the hole, about 1 at the far edge
+  float k = clamp(t * 1.62 - d * .62, 0., 1.);                 // the near side goes first
+  float pinch = k * k * (3. - 2. * k), fall = k * k * k * (.35 + .65 * k);
+  vec2 off = p - h;
+  float turn = sin(k * 3.14159) * .13 * (1. - d * .4);         // a slight swirl on the way
+  off = mat2(cos(turn), sin(turn), -sin(turn), cos(turn)) * off;
+  float wave = sin(a.y * 7. - t * 13.) * sin(k * 3.14159) * win.z * .018;
+  float x = mix(off.x + wave, (a.x - .5) * hole.z, pinch);
+  float y = mix(off.y, 0., fall);
+  x *= mix(1., smoothstep(-.05, .55, abs(y) / far + .18), pinch * .55);  // a neck forms at the hole
+  p = h + vec2(x, y);
+  near = 1. - clamp(length(p - h) / (far * .42), 0., 1.);
+  gone = k;
+  gl_Position = vec4(p.x / view.x * 2. - 1., 1. - p.y / view.y * 2., 0., 1.);
+}`;
+  const fs = `
+precision highp float; varying vec2 uv; varying float near, gone; uniform sampler2D pic; uniform vec4 win; uniform float dark;
+void main() {
+  // Corners round off until it is a drop.
+  vec2 s = win.zw * .5, q = abs((uv - .5) * win.zw);
+  float r = mix(13., min(s.x, s.y) * .95, smoothstep(.05, .8, gone));
+  vec2 c = q - s + r;
+  float edge = length(max(c, 0.)) + min(max(c.x, c.y), 0.) - r;
+  float a = 1. - smoothstep(-1.2, .6, edge);
+  // Bent like a lens along the rim, with a sheen on it.
+  float rim = smoothstep(-46., 0., edge) * smoothstep(0., .35, gone);
+  vec2 bend = (uv - .5) * rim * .045;
+  vec3 col = vec3(texture2D(pic, uv - bend * 1.03).r, texture2D(pic, uv - bend).g, texture2D(pic, uv - bend * .97).b);
+  col += rim * rim * .28 * (1. - near);
+  float in_ = smoothstep(.45, 1., near) * smoothstep(.2, .75, gone);
+  col = mix(col, vec3(0.), in_ * dark);                         // no light gets out of the notch
+  a *= 1. - in_ * (1. - dark);
+  gl_FragColor = vec4(col, 1.) * a;
+}`;
+  const prog = gl.createProgram();
+  for (const [kind, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s)); gl.attachShader(prog, s); }
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const N = 48, points = [];
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) for (const [x, y] of [[0, 0], [1, 0], [0, 1], [0, 1], [1, 0], [1, 1]]) points.push((i + x) / N, (j + y) / N);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(points), gl.STATIC_DRAW);
+  const at = gl.getAttribLocation(prog, 'a'), u = n => gl.getUniformLocation(prog, n);
+  gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.uniform4f(u('win'), win.x, win.y, win.w, win.h); gl.uniform3f(u('hole'), hole.x, hole.y, hole.w); gl.uniform2f(u('view'), W, H);
+  const away = (a, size, to) => Math.max(Math.abs(a - to), Math.abs(a + size - to));   // of its farthest corner
+  gl.uniform1f(u('dark'), hole.dark ? 1 : 0);
+  gl.uniform1f(u('far'), Math.hypot(away(win.x, win.w, hole.x), away(win.y, win.h, hole.y)));
+  gl.viewport(0, 0, canvas.width, canvas.height); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); gl.clearColor(0, 0, 0, 0);
+  const time = u('t');
+  return t => { gl.clear(gl.COLOR_BUFFER_BIT); gl.uniform1f(time, t); if (t < 1) gl.drawArrays(gl.TRIANGLES, 0, points.length / 2); };
+}
+</script></body></html>

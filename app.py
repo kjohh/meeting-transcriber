@@ -364,6 +364,7 @@ _mic_test_stream = None  # separate stream used by onboarding mic preview
 _device_lock = threading.Lock()
 _main_window = None      # pywebview window; set in __main__
 _on_language = None      # called with the new interface language; set in __main__
+_on_starting = None      # called when a recording is about to start (or fail to); set in __main__
 _on_recording = None     # called with True / False (and whether the window may go); set in __main__
 
 
@@ -2211,6 +2212,8 @@ def route_start():
         log.info("start: local model %s%s", alias, " (bundled fallback)" if using_fallback else "")
     if not os.path.exists(BINARY):
         return jsonify({"ok": False, "error": "找不到音訊擷取元件，請重新安裝 App。"})
+    if _on_starting is not None and not _recording:
+        _on_starting()
 
     with _lifecycle_lock:   # a /stop in progress has queued its last chunk by the time we get this
         last = _session if not _recording else None
@@ -5561,7 +5564,10 @@ if __name__ == "__main__":
     import mainwindow
 
     def _dress():
-        mainwindow.dress(window.native, on_away=lambda _away: _which_window())
+        with open(os.path.join(_resource_dir(), "static", "swallow.html"), encoding="utf-8") as f:
+            page = f.read()
+        mainwindow.dress(window.native, on_away=lambda _away: _which_window(),
+                         mouth=lambda: strip.mouth(load_strip()["mode"] == "notch"), page=page)
     window.events.before_show += _dress
 
     def _words():           # there from here on, and not handed out yet
@@ -5592,6 +5598,8 @@ if __name__ == "__main__":
                 recording_now["activity"] = None
             if on and tuck:
                 mainwindow.tuck()
+            elif on:
+                mainwindow.stay()
             _which_window()
         AppHelper.callAfter(_do)
 
@@ -5611,6 +5619,10 @@ if __name__ == "__main__":
                      on_moved=lambda origin: _save_setting("strip_origin", origin),
                      on_opened=_front, origin=_read_config().get("strip_origin"))
     _on_recording = _recording_changed
+
+    def _on_starting():
+        from PyObjCTools import AppHelper
+        AppHelper.callAfter(mainwindow.prepare)
 
     # ── Native menus + keyboard shortcuts ──
     # pywebview's MenuAction has no shortcut support, so the key equivalents
