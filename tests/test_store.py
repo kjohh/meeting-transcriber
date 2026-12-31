@@ -227,6 +227,88 @@ class PowerCut(AppCase):
         self.get("/meetings/20260102-000000-aaaaaa", 404)
 
 
+class SecondCopy(AppCase):
+    """The data folder of the test run as a whole; its lock is only used here."""
+
+    CHILD = """
+import subprocess, sys, time
+sys.path[:0] = [%r]
+import app as A
+print(A.claim_data_folder(0), flush=True)
+subprocess.Popen(["sleep", "3"])        # a helper of its own may live on a little
+time.sleep(60)
+""" % ROOT
+
+    def copy(self):
+        p = subprocess.Popen([sys.executable, "-c", self.CHILD], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p, p.stdout.readline().strip()
+
+    def test_one_at_a_time_and_free_again_after_a_crash(self):
+        first, got = self.copy()
+        self.assertEqual(got, "True")
+        with open(os.path.join(os.environ["MT_DATA_DIR"], ".lock")) as f:
+            self.assertEqual(int(f.read()), first.pid)
+        self.assertIs(A.claim_data_folder(0), False)
+        first.send_signal(signal.SIGKILL)
+        first.wait()
+        third, got = self.copy()
+        self.assertEqual(got, "True")
+
+    def test_waits_for_a_copy_that_is_quitting(self):
+        first, _ = self.copy()
+        threading.Timer(0.3, first.kill).start()
+        self.assertIs(A.claim_data_folder(5), True)
+        A._data_lock.close()
+
+    def test_the_second_ends_before_it_touches_anything(self):
+        """app.py as it is launched. If it got past the lock, the first thing
+        it would meet is a stand-in for pywebview that ends it: no window."""
+        first, _ = self.copy()
+        stub = os.path.join(self.tmp, "stub")
+        os.mkdir(stub)
+        with open(os.path.join(stub, "webview.py"), "w") as f:
+            f.write("raise SystemExit(33)\n")
+        env = {**os.environ, "PYTHONPATH": stub, "PYTHONDONTWRITEBYTECODE": "1"}
+        run = lambda: subprocess.run([sys.executable, os.path.join(ROOT, "app.py")], env=env, capture_output=True, timeout=60)
+        self.assertEqual(run().returncode, 0)
+        first.kill()
+        first.wait()
+        self.assertEqual(run().returncode, 33)
+
+    def test_the_running_copy_comes_to_the_front(self):
+        import AppKit
+        with open(os.path.join(os.environ["MT_DATA_DIR"], ".lock"), "w") as f:
+            f.write("4321")
+        other = mock.Mock()
+        other.bundleURL().path.return_value = "/Applications/X.app"
+        apps = mock.Mock()
+        apps.runningApplicationWithProcessIdentifier_.return_value = other
+        with mock.patch.object(AppKit, "NSRunningApplication", apps), \
+                mock.patch.object(A, "_is_frozen_bundle", return_value=True), \
+                mock.patch.object(A.subprocess, "run") as run:
+            A.bring_up_other_copy()
+        apps.runningApplicationWithProcessIdentifier_.assert_called_once_with(4321)
+        other.unhide.assert_called_once()
+        other.activateWithOptions_.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["open", "/Applications/X.app"])
+
+    def test_without_the_lock_nothing_is_recovered_or_tidied(self):
+        m = self.library.create()
+        self.library._live.clear()
+        A.open_library(False)
+        self._wait_idle()
+        self.assertIsNone(self.on_disk(m["id"])["ended"])
+        A.open_library(True)
+        self.assertIsNotNone(self.on_disk(m["id"])["ended"])
+
+    def test_a_volume_without_locks(self):
+        with mock.patch.object(A.fcntl, "flock", side_effect=OSError(errno.ENOTSUP, "x")):
+            self.assertIsNone(A.claim_data_folder(0))
+
+
 class Deleting(AppCase):
     def test_a_meeting_deleted_while_its_audio_is_converted_stays_away(self):
         m = self.library.create(ended=meetings.now_iso())

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import fcntl
 import io
 import json
 import logging
@@ -802,10 +803,69 @@ def _retry_saves(library: meetings.MeetingStore):
         time.sleep(SAVE_RETRY)
 
 
-def open_library():
+# Held for as long as this process lives, see claim_data_folder().
+_data_lock = None
+
+
+def claim_data_folder(wait: float = 2.0) -> Optional[bool]:
+    """One copy of the app at a time may work on the data folder: a second one
+    would take the meeting being recorded for one that crashed, and convert and
+    delete its audio while it is written. True: it is ours, until this process
+    ends in whatever way (macOS lets go of the lock then). False: another copy
+    has it. None: can't tell, not every kind of volume has locks.
+    *wait*: a copy that is just quitting may need a moment."""
+    global _data_lock
+    until = time.monotonic() + wait
+    try:
+        f = open(os.path.join(_user_data_dir(), ".lock"), "a+")
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    f.close()
+                    return False
+                time.sleep(0.1)
+    except OSError as e:
+        log.warning("the data folder can't be locked: %s", e)
+        return None
+    _data_lock = f
+    try:
+        f.truncate(0)
+        f.write(str(os.getpid()))
+        f.flush()
+    except OSError:
+        pass            # a full disk; only bring_up_other_copy() needs it
+    return True
+
+
+def bring_up_other_copy():
+    """Show the copy that has the data folder, instead of starting this one."""
+    try:
+        with open(os.path.join(_user_data_dir(), ".lock")) as f:
+            pid = int(f.read())
+        import AppKit
+        other = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if other is None:
+            return
+        other.unhide()          # while recording its window is put away
+        other.activateWithOptions_(AppKit.NSApplicationActivateAllWindows
+                                   | AppKit.NSApplicationActivateIgnoringOtherApps)
+        # macOS may refuse one app that activates another; opening it always works.
+        if _is_frozen_bundle() and other.bundleURL() is not None:
+            subprocess.run(["open", str(other.bundleURL().path())], timeout=10)
+    except Exception as e:
+        print(f"NOTE: could not show the running copy: {e}", file=sys.stderr)
+
+
+def open_library(alone: bool = True):
     """At launch, before the page loads: move the old draft in, close meetings
-    a crash left open, and leave the slow part (audio) to a thread."""
+    a crash left open, and leave the slow part (audio) to a thread. Not without
+    the lock on the data folder: what looks left behind may be in use."""
     global _pending_draft
+    if not alone:
+        return
     try:
         _library.migrate_draft(DRAFT_FILE)
     except Exception:
@@ -4816,13 +4876,20 @@ if __name__ == "__main__":
     # function, because spawn always re-executes the main module.
     mp.freeze_support()
 
+    # Before anything is read or written: see claim_data_folder().
+    alone = claim_data_folder()
+    if alone is False:
+        bring_up_other_copy()
+        sys.exit(0)
+
     import webview
 
     setup_logging()
     threading.Thread(target=preload_api_key, daemon=True).start()
-    cleanup_orphan_tempfiles()
-    open_library()
-    reap_orphan_audio_taps()
+    if alone:
+        cleanup_orphan_tempfiles()
+        reap_orphan_audio_taps()
+    open_library(bool(alone))
     _translate_enabled = load_translate()  # restore the toggle from config
     _language = load_language()
 
