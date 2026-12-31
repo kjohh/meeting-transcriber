@@ -202,9 +202,10 @@ const waitingHTML = () => [82, 58].map(w => `<div class="l wait"><time></time><s
 const blankHTML = (h, p, more) => `<div class="blank"><div><h2>${esc(h)}</h2><p>${esc(p || '')}</p></div>${more || ''}</div>`;
 
 let shown = {name: '', title: ''};      // what the title field was last given, and the title it stands for
+let retitled = false;                   // something else has been saved since, while typing
 function drawHead() {
   const m = S.m, t = $('#title');
-  if (document.activeElement !== t) { shown = {name: m ? nameOf(m) : '', title: m?.title}; t.value = shown.name; }
+  if (document.activeElement !== t) { shown = {name: m ? nameOf(m) : '', title: m?.title}; retitled = false; t.value = shown.name; }
   t.disabled = !m || !!m.damaged;
   $('#meta').textContent = m ? [`${dayOf(m)} ${timeOf(m)}`, isLive(m.id) || m.damaged ? '' : lengthOf(m), m.kind === 'recording' && m.in_person && !isLive(m.id) ? tx('room') : '', m.interrupted ? tx('interrupted') : ''].filter(Boolean).join('　') : '';
   $('#expb').hidden = $('#more').hidden = !m;
@@ -273,14 +274,18 @@ async function renew() {
   if (renewing || id !== S.cur) { again = true; return; }  // the answer under way may be older than this
   if (!id) return;
   if (editing()) { stale = true; return; }                // leaveLine() comes back here
-  const n = opening, missed = [], before = find(id), box = $('#script'), follow = isLive(id) && box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   renewing = true;
+  let saved;
+  do await (saved = saving); while (saved !== saving);    // or the answer has a line from before that was saved
+  renewing = id === S.cur && id === S.m?.id && !editing();
+  if (!renewing) { if (again) { again = false; renew(); } else if (editing()) stale = true; return; }
+  const n = opening, missed = [], before = find(id), box = $('#script'), follow = isLive(id) && box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   catching.add(missed);
   const d = await call('GET', '/meetings/' + id, null, true);
   catching.delete(missed);
   renewing = false;
-  if (n !== opening || !d?.meeting) return;
-  if (again) { again = false; return renew(); }
+  if (S.m?.id === S.cur && (again || n === opening && saved !== saving)) { again = false; return renew(); }
+  if (n !== opening || !d?.meeting) return;               // load() looks at *again* itself
   if (editing()) { stale = true; return; }
   const m = latest(d.meeting, before), other = stale || m.state !== S.m.state || JSON.stringify(m.lines) !== JSON.stringify(S.m.lines);
   stale = false;
@@ -896,6 +901,7 @@ async function leaveLine(e) {
   const ok = await saveLine(e, now);
   if (!ok) { keepText(now); e.textContent = l[field]; }
   if (stale || !ok) renew().then(() => { if (stale && !editing()) { stale = false; drawLines(); } });
+  if (ok && now !== was && S.kept.some(k => k.text === now)) { S.kept = S.kept.filter(k => k.text !== now); drawBars(); }
   if (ok && now !== was && field === 'text') learnFrom(was, now);
 }
 function saveTitle(t) {
@@ -909,7 +915,7 @@ function saveTitle(t) {
 }
 async function leaveTitle(t) {
   const typed = t.value.trim();
-  if (typed !== shown.name && !await saveTitle(t)) keepText(typed);
+  if ((typed !== shown.name || retitled) && !await saveTitle(t)) keepText(typed);
   drawHead();
 }
 let keptN = 0;
@@ -918,7 +924,7 @@ function saveTyped() {
   clearTimeout(typedT);
   const e = typing();
   if (!e || !S.m) return;
-  if (e.id === 'title') { if (e.value.trim()) saveTitle(e); } else saveLine(e, e.textContent.trim());
+  if (e.id === 'title') { const name = e.value.trim(); if (name && (name !== shown.name || retitled)) { retitled = true; saveTitle(e); } } else saveLine(e, e.textContent.trim());
 }
 
 document.addEventListener('click', e => {

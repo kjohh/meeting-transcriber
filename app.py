@@ -20,7 +20,7 @@ import threading
 import time
 import wave
 from collections import Counter, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -401,6 +401,11 @@ _download_lock = threading.Lock()
 # per recording session, started at /start and reaped at /stop.
 _local_worker: Optional["LocalWhisperWorker"] = None
 _local_worker_lock = threading.Lock()
+# Whose model the one local worker has: held from deciding that until it is
+# loaded, by /start (local) and by files. Loading takes seconds, so a file must
+# not hold _lifecycle_lock meanwhile: pausing and stopping would wait for it.
+# Taken before _lifecycle_lock, never while holding that.
+_model_lock = threading.Lock()
 
 # Prompt chain — last N transcript segments fed back as conditioning. Whisper's
 # prompt window is ~224 tokens, so we cap by char count and keep only recent.
@@ -449,7 +454,7 @@ _translate_usage: dict = {"limit": 0, "used": 0, "remaining": 0, "reset": "", "e
 _swift_proc: Optional[subprocess.Popen] = None
 _sys_capture_thread: Optional[threading.Thread] = None
 _sys_audio: Optional["SysAudio"] = None     # of the recording in progress, or the last one
-_mic_stream = None              # opened by /start, from then on in the hands of _mic_supervisor
+_mic_stream = None              # the latest one; each belongs to the _mic_supervisor that closes it
 _mic_thread: Optional[threading.Thread] = None
 _mic_beat = 0                   # counts the mic's callbacks
 # Guarded by _buf_lock:
@@ -2182,7 +2187,7 @@ def route_start():
     global _recording, _paused, _swift_proc, _mic_stream, _language, _backend
     global _chunk_worker_thread, _transcribe_consumer_thread, _local_worker
     global _sys_capture_thread, _mic_gate_deadline, _mix_gain_sys, _mix_gain_mic, _session
-    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap
+    global _session_key, _sys_audio, _mic_thread, _mic_end, _mic_gap, _sys_owed
 
     data = request.json or {}
     language = data.get("language", "auto")
@@ -2212,7 +2217,7 @@ def route_start():
         # (Same language, other model: a better one has just been downloaded.)
         last.wait_drained()
 
-    with _lifecycle_lock:
+    with _model_lock if backend == "local" else nullcontext(), _lifecycle_lock:
         if _recording:
             return jsonify({"ok": False, "error": "已經在錄音中"})
 
@@ -2237,6 +2242,7 @@ def route_start():
             _sys_buf.clear()
             _mic_buf.clear()
             _mic_end, _mic_gap = None, False
+            _sys_owed = 0
 
         # The last recording may still have chunks waiting. They stay in the
         # queue: each one knows its meeting.
@@ -2273,7 +2279,7 @@ def route_start():
             return jsonify({"ok": False, "error": f"無法使用麥克風。請確認有接上麥克風，而且系統設定中已允許 Meeting Transcriber 使用。（{e}）"})
 
         session = _session = _begin_session(language, backend)
-        _mic_thread = threading.Thread(target=_mic_supervisor, args=(session.stop,), daemon=True)
+        _mic_thread = threading.Thread(target=_mic_supervisor, args=(session.stop, _mic_stream), daemon=True)
         _mic_thread.start()
 
         # System audio runs under a supervisor thread that re-spawns the Swift
@@ -3116,6 +3122,10 @@ def route_export_format():
 
 # Times either stream was filled up with silence; see _cut_chunks.
 _sys_aligns = _mic_aligns = 0
+# Samples by which chunks went beyond what the capture had delivered. When it
+# mends itself (DROP), it sends silence for all the time it was away, and this
+# much of that has been counted already. Guarded by _buf_lock.
+_sys_owed = 0
 
 
 def _align_sys_buf(incoming: int) -> None:
@@ -3123,7 +3133,8 @@ def _align_sys_buf(incoming: int) -> None:
     silence, so its audio lines up with the mic in the mix and the missing
     stretch isn't read as the remote side having stopped talking. Caller holds
     _buf_lock."""
-    global _sys_aligns
+    global _sys_aligns, _sys_owed
+    _sys_owed = 0           # a new one doesn't send what the last one missed
     mic = sum(map(len, _mic_buf))
     if _mic_end and time.monotonic() - _mic_end[1] > 0.5:
         mic = max(mic, _mic_due() - _buf_cut)   # it is away too, and not filled up yet
@@ -3167,7 +3178,7 @@ def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
     always gets a 4-byte-aligned buffer (an unaligned buffer raises ValueError,
     which previously killed this thread silently and stranded the Swift process
     holding the audio tap)."""
-    global _sys_bands
+    global _sys_bands, _sys_owed
     usable = len(data) - len(data) % 4
     if usable:
         samples = np.frombuffer(data[:usable], dtype=np.float32).copy()
@@ -3176,7 +3187,10 @@ def _add_sys(watch: "SysAudio", data: bytes) -> bytes:
                 if not watch.connected:
                     _align_sys_buf(len(samples))
                     watch.connected = True
-                _sys_buf.append(samples)
+                late = min(_sys_owed, len(samples))
+                _sys_owed -= late
+                if late < len(samples):
+                    _sys_buf.append(samples[late:])
         _sys_bands = _bands(samples)
         if samples.any():
             watch.sound()
@@ -3562,11 +3576,12 @@ def _close_mic_test():
             pass
 
 
-def _mic_supervisor(stop: threading.Event):
-    """Own the recording's microphone from when /start has opened it. A device
-    that goes away (headphones out of reach, or out of battery) just stops
-    calling back: open the default input of now, and fill the time in between
-    with silence. Closes it when the recording ends."""
+def _mic_supervisor(stop: threading.Event, stream):
+    """Own the recording's microphone from when /start has opened it (*stream*).
+    A device that goes away (headphones out of reach, or out of battery) just
+    stops calling back: open the default input of now, and fill the time in
+    between with silence. Closes it when the recording ends, and only its own: when a
+    device hangs, that can be after the next recording has opened another."""
     beat, quiet, tries, told, last = _mic_beat, 0.0, 0, False, time.monotonic()
     try:
         while not stop.wait(MIC_TICK):
@@ -3594,7 +3609,8 @@ def _mic_supervisor(stop: threading.Event):
                 told = True
                 _notice("mic_lost", True)
             quiet, tries = 0.0, tries + 1
-            if not _reopen_mic(stop) and not told and not stop.is_set():
+            stream, opened = _reopen_mic(stop, stream)
+            if not opened and not told and not stop.is_set():
                 told = True
                 _notice("mic_lost", True)
             last = time.monotonic()
@@ -3603,7 +3619,7 @@ def _mic_supervisor(stop: threading.Event):
             _notice("mic_lost", False)
         try:
             with _devices():
-                _close_mic(drain=not tries)     # one that is away has nothing, and may hang
+                _close_mic(stream, drain=not tries)     # one that is away has nothing, and may hang
         except RuntimeError as e:
             log.warning("microphone: %s", e)
 
@@ -3617,36 +3633,43 @@ def _mic_away():
             _fill_mic()
 
 
-def _close_mic(drain: bool = False):
+def _close_mic(stream, drain: bool = False):
     """*drain*: let it hand over what it still has. Caller holds _devices()."""
     global _mic_stream
-    if _mic_stream is None:
+    if stream is None:
         return
     try:
         if drain:
-            _mic_stream.stop()
+            stream.stop()
     except Exception as e:
         log.warning("microphone: did not stop: %s", e)
     try:
-        _mic_stream.close()
+        stream.close()
     except Exception as e:
         log.warning("microphone: did not close: %s", e)
-    _mic_stream = None
+    if _mic_stream is stream:
+        _mic_stream = None
 
 
-def _reopen_mic(stop: threading.Event) -> bool:
+def _reopen_mic(stop: threading.Event, stream):
+    """Put the default input of now in place of *stream*. Returns the stream
+    that is there afterwards, if any, and whether that is a new one."""
     global _mic_stream
     try:
         with _devices():
-            _close_mic()
+            _close_mic(stream)
+            stream = None
             if stop.is_set():
-                return False
+                return None, False
             _refresh_devices()
-            _mic_stream = _open_mic(_mic_cb)
-        return True
+            stream = _mic_stream = _open_mic(_mic_cb)
+            if stop.is_set():       # it took so long that the recording is over
+                _close_mic(stream)
+                return None, False
+        return stream, True
     except Exception as e:
         log.warning("microphone: could not be opened again: %s", e)
-        return False
+        return stream, False
 
 
 def _mic_test_cb(indata, frames, time_info, status):
@@ -4253,7 +4276,7 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
     rather than spawning per-chunk threads — the consumer thread drains the
     queue serially. Also puts the audio on disk as it comes in (track.keep).
     """
-    global _buf_cut
+    global _buf_cut, _sys_owed
     overlap_samples = int(SAMPLE_RATE * OVERLAP)
     _prompt_chain.clear()
     last_pause_state = False
@@ -4332,7 +4355,11 @@ def _cut_chunks(session: Optional[Session], track: RecordingTrack):
             # A stalled stream gives up only what it had: anything it received
             # since the snapshot is new. Unless it reconnected meanwhile and
             # was filled up to the other, including the part removed here.
-            _drop_front(_sys_buf, used if _sys_aligns != aligns[0] else min(used, len(sa)))
+            # The capture sends later what it is behind, so its side is always
+            # cut in full, and what isn't there yet is taken off that.
+            have = sum(map(len, _sys_buf))
+            _drop_front(_sys_buf, used)
+            _sys_owed = _sys_owed + max(0, used - have) if _sys_aligns == aligns[0] else 0
             _drop_front(_mic_buf, used if _mic_aligns != aligns[1] else min(used, len(ma)))
             _buf_cut += used
         offset = track.origin / SAMPLE_RATE
@@ -4976,9 +5003,10 @@ def _worker_for_file(language: str) -> Optional["LocalWhisperWorker"]:
     """The worker with the model for *language*, or None while a recording
     needs it. In one step, or a recording could start between looking and
     changing the model, and get the wrong one."""
-    with _lifecycle_lock:
-        if _worker_wanted():
-            return None
+    with _model_lock:           # no local recording can start while this is held
+        with _lifecycle_lock:
+            if _worker_wanted():
+                return None
         _, model_path = resolve_local_model(language)
         if model_path is None:
             raise RuntimeError("找不到語音模型，請重新安裝 App。")

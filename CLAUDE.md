@@ -97,7 +97,7 @@ coreaudio_tap ─────┘                                                
   - `open()` 是使用者自己要去看某一場；App 自己換的一律用 `load()`，同一場內容變了用 `renew()`。後兩個不會把人從設定頁拉走，也不會重畫正在改的那一句（`stale` 記著，離開那一句才畫）。
   - 每一句帶著 `index`。跟頁面上的下一個位置不同就重抓，不能直接接在後面，否則之後的修改會寫到別句。
   - 視窗收起時動畫不會前進也不會結束，要等動畫就用 `anim()` 回的 `finished`，它最多等到動畫該結束的時間。
-- **改字**：打字停 0.25 秒就存（按下 ⌘ 馬上存），所以結束 App 不會掉字。`PATCH` 帶著 `was`（那一句原本的 `text`、`tr`、`start`），對不上伺服器就回 409 而且不寫；頁面把使用者打的字留在提示列，可以複製。沒帶 `was` 的呼叫照舊直接寫入，由呼叫的人自己確定 index 是對的。
+- **改字**：打字停 0.25 秒就存（按下 ⌘ 馬上存），所以結束 App 不會掉字。`PATCH` 帶著 `was`（那一句原本的 `text`、`tr`、`start`），對不上伺服器就回 409 而且不寫；頁面把使用者打的字留在提示列，可以複製。沒帶 `was` 的呼叫照舊直接寫入，由呼叫的人自己確定 index 是對的。標題打到一半存過（`retitled`），離開時就算改回原樣也要再存一次；沒存過就不能存，會蓋掉行事曆剛換上的名稱。`renew()` 要等存檔做完才去抓，不然頁面會退回舊的那一句，下一次修改就對不上。
 - **文字**都在 `static/text.js`，加字要兩種語言一起加（測試會比對）。不寫死在 HTML 或 JS。選單列與系統對話框的字在 `app.py`（`UI_LOCALIZATION*`、`MENU_EN`）。
 - 所有互動都要有過場；`prefers-reduced-motion` 時關掉。文字對比至少 4.5:1，六組配色都要過。
 
@@ -118,6 +118,8 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 **aggregate device 的時鐘不能綁正在用的耳機。** AirPods 同時當麥克風和輸出時，綁在它上面的擷取約 2 秒就斷，重開又斷：2026-12 有一場 57 分鐘的會議斷了 814 次，對方的聲音少一半（最可能是每次開始擷取都讓系統重新發布耳機裝置，這點是推論，沒有直接看到）。所以時鐘固定用內建喇叭（tap 錄的是所有程式的輸出，跟時鐘是誰無關），輸出裝置怎麼換都不用重開。有程式在放音卻錄到全零時，helper 依序換 `tap-only`、`output`（預設輸出裝置）；錄到過聲音的時鐘就固定用，「錄到過」只算在那個時鐘上。**`output` 是藍牙時，不會因為全零而輪到它**：提早進會議、大家還沒講話時也是全零，第一句話剛好落在那段就會固定在耳機上。只有另外兩個都建不起來或完全沒有 callback 時才用。3 秒沒有 callback 或取樣率變了就在程序內重建（從頭到尾沒有 callback 的時鐘直接換下一個），空窗補靜音，跟麥克風對齊。取樣率要讀 aggregate 的，不能只信 `kAudioTapPropertyFormat`。app.log 會寫用了哪個時鐘、實際取樣率、有聲音的比例、輸出入裝置的變化（只寫類型和編號，不寫名稱和 UID）。
 
 只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。helper 在程序內重建（`DROP:`）也算一次。
+
+helper 自己重建後，會把中斷的時間整段補成零送出來。中斷期間 chunk worker 照樣依麥克風的長度往前切，所以切掉但對方那路還沒到的長度記在 `_sys_owed`，之後收到的先扣掉，否則同一段時間算兩次，之後的時間都會偏晚。重新 spawn 的不會補，由 `_align_sys_buf` 對齊，同時把 `_sys_owed` 歸零。
 
 其他情況（都在 `_sys_capture_supervisor` 和 `SysAudio`）：
 
@@ -171,7 +173,7 @@ Groq 金鑰存 Keychain（generic password，service `Meeting Transcriber`），
 
 - PortAudio 只在啟動時列一次裝置，所以 `/start` 和重開之前都要重新初始化（`_refresh_devices`）。**有任何 stream 開著時不能做**：設定頁的麥克風預覽會先被關掉。開關、列出裝置都要拿 `_devices()`。
 - 空窗補靜音，長度照時鐘和絕對位置（`_buf_cut`）算，不能只看 buffer 長度：這段時間 chunk worker 照樣在切系統音，會切掉比麥克風現有還多的量。
-- 麥克風 stream 開好之後歸這個 thread 管，也由它關。
+- 麥克風 stream 開好之後歸這個 thread 管，也由它關，而且**只關自己開的**：裝置卡住超過 `STOP_WAIT` 時，它會活到下一場開始之後，那時 `_mic_stream` 已經是別場的。開好後還要再看一次錄音是不是已經結束。
 
 **停止時先停來源，再告訴 chunk worker**（`_recording = False`）：反過來的話，裝置裡最後 0.1 到 0.4 秒收不到。裝置卡住時 `/stop` 最多等 `STOP_WAIT`（6 秒），沒收完的 thread 自己收，不會碰到下一場。
 
@@ -202,6 +204,8 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 ### 停止錄音與下一場
 
 每個 chunk 記著切下來當時的語言和轉錄方式（`ChunkInfo`），停止後馬上換語言，只影響下一場。`/language` 要拿 `_lifecycle_lock`，才不會搶在最後一段切下來之前。下一場的語言、轉錄方式或模型不同時，`/start` 會等上一場轉完。
+
+**載入模型時不能拿著 `_lifecycle_lock`**（`/start` 自己除外）：暫停和停止都要等它，這段時間還在錄。檔案要用本機模型時拿 `_model_lock`，本機模式的 `/start` 也要先拿它，所以兩邊不會搶同一個 worker。順序固定是 `_model_lock` 先、`_lifecycle_lock` 後。
 
 `/stop` 立刻廣播 `state`，會議變成 `finishing`，等這一場的 chunk 全部轉完（`Session.wait_drained`，不設上限）才算結束。慢的 Mac 可能要一陣子，所以下一場可以先開始：排隊中的 chunk 留在 queue，由同一個 consumer 接著處理，每個 chunk 自己記得屬於哪一場。以前是等 30 秒就放棄，下一次 `/start` 會把剩下的清掉。
 

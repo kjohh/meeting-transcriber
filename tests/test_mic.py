@@ -89,7 +89,7 @@ class Mic(FakeDevices):
             p.start()
             self.addCleanup(p.stop)
         self.addCleanup(self._stop_devices)
-        self.got, self.sys_on = [], False
+        self.got, self.sys_on, self.sys_away = [], False, False
 
     def _terminate(self):
         self.pa.stop()
@@ -102,6 +102,12 @@ class Mic(FakeDevices):
         """The capture, in real time."""
         sent, began = 0, time.monotonic()
         while self.sys_on and not watch.stop.wait(0.02):
+            if self.sys_away:
+                continue
+            missed = int((time.monotonic() - began) * 10) - sent
+            if missed > 5:      # as the helper does when it has mended itself
+                A._add_sys(watch, bytes(missed * BLOCK * 4))
+                sent += missed
             while sent < (time.monotonic() - began) * 10:
                 sent += 1
                 A._add_sys(watch, self.pa.hear(began + sent * 0.1).tobytes())
@@ -196,6 +202,60 @@ class Mic(FakeDevices):
             A._align_sys_buf(BLOCK)
         self.assertAlmostEqual(sum(map(len, A._sys_buf)) / SR, 6.4, delta=0.05)
 
+    def test_a_capture_that_mends_itself_stays_in_step(self):
+        """It sends silence for the time it was away, part of which the chunks
+        cut meanwhile have counted already."""
+        for mic_too in (False, True):
+            with self.subTest(mic_too=mic_too):
+                self.got.clear()
+                self.pa.__init__()
+                self.sys_on, self.sys_away = True, False
+                with mock.patch.multiple(A, CHUNK_DURATION=0.7, OVERLAP=0.1, _best_cut_index=lambda a: None):
+                    self.record()
+                    time.sleep(0.5)
+                    first = self.click()
+                    for _ in range(2):
+                        self.sys_away = True
+                        if mic_too:
+                            self.lose()
+                        time.sleep(1.8)
+                        self.sys_away = False
+                        time.sleep(0.5)
+                    second = self.click()
+                    time.sleep(1)
+                    self.post("/stop")
+                for side in self.tracks():
+                    a, b = self.clicks(side)
+                    self.assertAlmostEqual(b - a, second - first, delta=0.3)
+
+    def test_stopped_while_the_next_device_is_slow_to_open(self):
+        """It opens when the next recording has begun, which has its own."""
+        real, opened = Stream.start, []
+
+        def slow(stream):
+            opened.append(stream)
+            if len(opened) == 2:
+                time.sleep(2.2)
+            real(stream)
+        with mock.patch.object(Stream, "start", slow), mock.patch.object(A, "STOP_WAIT", 1.5):
+            self.record()
+            time.sleep(0.5)
+            self.lose()
+            self.wait(lambda: len(opened) == 2, 5)
+            old = A._mic_thread
+            self.post("/stop")
+            self.assertTrue(old.is_alive())
+            self.start()
+            old.join(5)
+            time.sleep(0.3)
+            self.assertEqual(self.pa.open, ["built-in"])
+            self.assertFalse(opened[2].closed)
+            beat = A._mic_beat
+            time.sleep(1)
+            self.assertAlmostEqual(A._mic_beat - beat, 10, delta=3)
+            self.post("/stop")
+        self.assertEqual(self.pa.open, [])
+
     def test_filled_up_while_a_chunk_is_being_cut(self):
         """Between the chunk worker's look at the buffers and its cut."""
         A._mic_buf.append(np.zeros(SR, np.float32))
@@ -214,14 +274,14 @@ class Mic(FakeDevices):
 
     def test_a_pause_is_not_a_lost_device(self):
         self.record()
-        time.sleep(0.5)
+        time.sleep(0.9)         # less than half a second is not worth a chunk
         self.post("/pause")
         time.sleep(2)
         self.post("/pause")
-        time.sleep(0.5)
+        time.sleep(0.9)
         self.post("/stop")
         self.assertEqual((len(self.pa.streams), self.notices()), (1, []))
-        self.assertAlmostEqual(max(o + len(m) / SR for o, m, _ in self.got), 1.2, delta=0.7)    # 3 with the pause
+        self.assertAlmostEqual(max(o + len(m) / SR for o, m, _ in self.got), 1.8, delta=0.7)    # 3.8 with the pause
 
     def test_lost_in_a_pause(self):
         """Ready again when it goes on, and the pause isn't filled up."""
@@ -251,6 +311,17 @@ class Mic(FakeDevices):
         self.assertEqual(self.pa.open, ["usb"])
         self.post("/stop")
         self.assertEqual(self.notices(), [True, False])
+
+    def test_devices_that_do_not_answer_are_said_too(self):
+        with mock.patch.object(A, "STOP_WAIT", 0.3):
+            self.record()
+            time.sleep(0.3)
+            with A._device_lock:
+                self.lose()
+                self.wait(lambda: self.notices() == [True], 5)
+            self.wait(lambda: self.notices() == [True, False], 6)
+            self.assertEqual(self.pa.open, ["built-in"])
+            self.post("/stop")
 
     def test_one_that_opens_but_stays_quiet_is_said_too(self):
         self.record()

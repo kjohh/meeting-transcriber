@@ -193,6 +193,41 @@ class Stopping(FakeDevices):
             job.join(10)
         self.assertEqual(len(loaded), 1)
 
+    def test_a_model_loading_for_a_file_holds_up_nobody(self):
+        """Neither the pause nor the end of a recording that doesn't need it. One
+        that does waits, and gets its own."""
+        self.gate.set()
+        loaded, loading, go = [], threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+
+        def load(path):
+            loaded.append(path)
+            if path == "zh":
+                loading.set()
+                go.wait(20)
+            return mock.Mock(transcribe=lambda *_: A._whole("from the file", 1.0))
+        with mock.patch.object(A, "_ensure_local_worker", load), mock.patch.object(A, "load_api_key", lambda: "k"), \
+                mock.patch.object(A, "resolve_local_model", lambda lang: (lang, lang)):
+            self.assertTrue(self.post("/start", language="en", backend="cloud")["ok"])
+            job = threading.Thread(target=A._transcribe_when_free, daemon=True,
+                                   args=(silence(1), "zh", "", lambda: False, lambda: None))
+            job.start()
+            self.assertTrue(loading.wait(5))
+            began = time.monotonic()
+            self.post("/pause")
+            self.post("/pause")
+            self.post("/stop")
+            self.assertLess(time.monotonic() - began, 2)
+            t = threading.Thread(target=self.start, daemon=True)
+            t.start()
+            time.sleep(0.3)
+            self.assertEqual((loaded, A._recording), (["zh"], False))
+            go.set()
+            t.join(10)
+            job.join(10)
+            self.assertEqual((loaded, A._recording), (["zh", "en"], True))
+            self.post("/stop")
+
     def test_consumer_that_has_left_is_replaced(self):
         self.gate.set()
         for n in (1, 2):
