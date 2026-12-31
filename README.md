@@ -11,7 +11,7 @@
 | 🌐 Cloud (Groq) | `whisper-large-v3-turbo` | 0.5–1s | 音訊經 Groq server | 免費 Groq API key |
 | 🔒 Local (whisper.cpp) | `large-v3-turbo-q8_0` / `breeze-q8` | 1–3s（Apple Silicon Mac） | 完全本機 | 內建基本模型，開箱即用；中文強化模型背景自動下載 |
 
-Local 模式預設用通用 Whisper turbo 處理所有語言；當你在工具列把語言切成「強制中文」時，才會自動換用 **Breeze ASR 25**（聯發科繁中強化版），辨識中文 / 中英夾雜場景顯著優於通用 Whisper。
+Local 模式預設用通用 Whisper turbo 處理所有語言；當你在「開始錄音」下面把語言切成「中文」時，才會自動換用 **Breeze ASR 25**（聯發科繁中強化版），辨識中文 / 中英夾雜場景顯著優於通用 Whisper。
 
 ## 安裝（給使用者）
 
@@ -78,6 +78,7 @@ DEVELOPER_ID="Developer ID Application: HAO HSIANG HSIA (R7RB39B5XN)" NOTARY_PRO
 - **Backend 切換**：UI dropdown 一鍵切雲端 / 本機，敏感會議走本地
 - **金鑰即時驗證**：填寫 Groq 金鑰時直接打 API 測試，無效不存；金鑰存在 macOS 鑰匙圈，不寫進設定檔
 - **模型 cache 共用 lazy-take-notes**：本機若已裝過 [lazy-take-notes](https://github.com/CJHwong/lazy-take-notes)，模型不會重複下載
+- **匯出給 AI 整理**：App 本身不做摘要。匯出時可以附上會議資訊（名稱、時間、詞彙、行事曆上的名稱和受邀的人）和「給 AI 的整理說明」，貼給 Claude 就能寫出摘要、決定和待辦
 - **原生 Save 對話框**：透過 pywebview JS API bridge 呼叫 macOS save panel
 - **權限自動偵測**：onboarding 內 polling 系統音訊權限（helper `--preflight`）+ `AVCaptureDevice.authorizationStatus`，授權完成瞬間顯示綠 ✓
 
@@ -94,6 +95,7 @@ session 期間語言 / backend 鎖定（避免「UI 改了但 in-flight session 
 ## 技術細節
 
 - **系統音擷取**：Swift binary 用 Core Audio process tap (macOS 14.4+)，權限是「僅系統音訊錄製」，不需要 BlackHole 等虛擬音訊裝置
+- **行事曆**（選用）：匯出時勾「會議資訊」再按「開啟」才會要求權限。只讀取，只帶入會議名稱、時間和人名，不含 email、備註、地點和連結
 - **前端即時更新**：Server-Sent Events (`/events`)
 - **設定儲存**：
   - Source mode：`./.config.json` + `./.vocab.local`（gitignored）

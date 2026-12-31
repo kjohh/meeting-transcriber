@@ -4,14 +4,13 @@ Run:  /opt/homebrew/bin/python3.13 -m unittest discover -s tests -v
 (No test framework to install; plain unittest.)
 """
 import os
-import sys
 import tempfile
 import unittest
 import wave
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import _env  # noqa: F401  (before app: points it at a temporary data folder)
 import app as A  # noqa: E402
 
 SR = A.SAMPLE_RATE
@@ -60,6 +59,33 @@ class LoopDetection(unittest.TestCase):
         self.assertFalse(A._is_repetition_loop("好,好,嗯"))
 
 
+    def test_what_people_say_is_not_a_loop(self):
+        for s in ("那我想一下...再跟你說", "嗯... 好, 那就下週", "對對對, 就是這樣", "好好好好, 我知道了",
+                  "大概要 1000 元, 或是 20000", "可以可以可以", "thank you, thank you, thank you.",
+                  "等一下... 等一下... 好了"):
+            self.assertFalse(A._has_runaway_repeat(s), s)
+            self.assertFalse(A._is_repetition_loop(A._collapse_runs(s)), s)
+
+    def test_decoder_loops_still_count(self):
+        for s in ("我們可以了解它的用途" * 3, "好的" * 8, "you know what " * 4, "對" * 12):
+            self.assertTrue(A._has_runaway_repeat(s), s)
+
+    def test_dots_stay_as_they_are(self):
+        s = "那我想一下... 再跟你說, 1000 元"
+        self.assertEqual(A._trim_repetition(A._collapse_runs(s)), s)
+
+
+class Traditional(unittest.TestCase):
+    def test_simplified_phrases_are_converted(self):
+        self.assertEqual(A._to_traditional("我看你 这就是我们说的头发"), "我看你 這就是我們說的頭髮")
+        self.assertEqual(A._to_traditional("启动为什么着急"), "啟動為什麼著急")
+
+    def test_everything_else_is_left_alone(self):
+        for s in ("皇后在公里數裡面, 台北只有一間", "吃里扒外 乾杯 干涉 發現", "Let us review 這個 feature",
+                  "会議は三時からです", ""):
+            self.assertEqual(A._to_traditional(s), s)
+
+
 class DropHallucinations(unittest.TestCase):
     def test_nonspeech_markers_removed(self):
         self.assertEqual(A._drop_hallucinations("[Music]", "zh"), "")
@@ -67,11 +93,22 @@ class DropHallucinations(unittest.TestCase):
     def test_zh_lock_drops_stock_english_filler(self):
         self.assertEqual(A._drop_hallucinations("Thank you.", "zh"), "")
 
+    def test_chinese_sentence_with_an_english_filler_kept(self):
+        for s in ("我覺得這樣就 OK。", "OK 好。", "那天我有跟他說 thank you。"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
     def test_subtitle_credit_dropped_but_not_a_mention(self):
         self.assertEqual(A._drop_hallucinations("字幕by索兰娅", "zh"), "")
         for s in ("影片的字幕 by 誰負責要先確認",
                   "字幕 by 誰負責要先確認，因為下週就要上線了",
                   "字幕by索兰娅 好那我們開始今天的會議，先看上週的進度。"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), s)
+
+    def test_subtitle_volunteer_dropped_but_not_a_mention(self):
+        for s in ("中文字幕志愿者 王小明", "字幕志願者：陳大文", "我會議中文字幕。", "會議中文字幕"):
+            self.assertEqual(A._drop_hallucinations(s, "zh"), "", s)
+        for s in ("中文字幕。", "會議中文字幕要誰來做？", "我們要找字幕志願者來幫忙嗎？", "影片要加中文字幕",
+                  "這場會議中文字幕要開著"):
             self.assertEqual(A._drop_hallucinations(s, "zh"), s)
 
     def test_zh_lock_keeps_real_english_sentence(self):
@@ -157,30 +194,6 @@ class UploadSegments(unittest.TestCase):
                 self.assertGreaterEqual(start % 5, 4.0 - 1e-6, f"cut at {start:.2f}s is inside speech")
         finally:
             os.unlink(path)
-
-
-class Draft(unittest.TestCase):
-    def setUp(self):
-        self._file = A.DRAFT_FILE
-        self._saved = list(A._lines)
-        fd, A.DRAFT_FILE = tempfile.mkstemp(suffix=".json")
-        os.close(fd)
-        os.unlink(A.DRAFT_FILE)
-        A._lines.clear()
-
-    def tearDown(self):
-        A.clear_draft()
-        A.DRAFT_FILE = self._file
-        A._lines.clear()
-        A._lines.extend(self._saved)
-
-    def test_unsaved_draft_offered_saved_draft_discarded(self):
-        A._lines.append({"ts": "1", "text": "a", "tr": "", "tag": ""})
-        A.save_draft()
-        self.assertEqual(len(A.load_draft()["lines"]), 1)
-        A.save_draft(saved=True)
-        self.assertIsNone(A.load_draft())
-        self.assertFalse(os.path.exists(A.DRAFT_FILE))
 
 
 if __name__ == "__main__":

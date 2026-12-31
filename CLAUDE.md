@@ -16,25 +16,40 @@
 ## 檔案佈局
 
 ```
-app.py                                     ← Flask + pywebview entry，所有後端邏輯
-static/index.html                          ← 前端單檔（含 CSS / JS）
+app.py                                     ← Flask + pywebview entry，錄音、轉錄、HTTP API
+meetings.py                                ← 會議庫：每場一個資料夾（meeting.json、versions/），舊草稿搬移
+meeting_audio.py                           ← 會議錄音：邊錄邊寫 WAV、轉 m4a、當機復原、保留期限
+calendar_events.py                         ← 匯出時讀 macOS 行事曆：挑出跟錄音重疊最多的那一筆（EventKit，用到才載入）
+speakers.py                                ← 誰在講話：麥克風 vs 系統音、回音判斷、把文字切給講者
+mainwindow.py                              ← 主視窗的上緣：拿掉標題列、紅綠燈位置、拖動視窗
+strip.py                                   ← 開會時浮在畫面上的那一條，或貼在瀏海上：原生視窗（NSPanel + WKWebView）
+static/index.html、app.css、app.js         ← 主視窗
+static/strip.html                          ← 那一條的頁面
+static/aurora.js                           ← 兩個視窗共用：配色、WebGL 漸層與聲波
+static/text.js                             ← 介面上所有的字，中英各一套；伺服器回的中文訊息也在這裡對照英文
 setup.py                                   ← py2app 打包設定
 requirements.txt                           ← Python deps
 native/Sources/coreaudio_tap/main.swift    ← Core Audio process tap 系統音擷取（+ --preflight / --request 權限查詢）
 native/.build/release/coreaudio_tap        ← 編譯後的 binary（不進 git，但 py2app 會 bundle 進 .app）
 scripts/build-app.sh                       ← 完整 build：icon → 內建模型（checksum）→ Swift → py2app → sign-and-package
 scripts/sign-and-package.sh                ← 由內而外簽章 + hardened runtime；DEVELOPER_ID 時公證 + dmg
-entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風）/ ad-hoc 開發版多 disable-library-validation
+entitlements.plist / entitlements-dev.plist ← release 最小集（麥克風、行事曆）/ ad-hoc 開發版多 disable-library-validation
 THIRD_PARTY_NOTICES.md                     ← 第三方授權（App 內「設定 → 關於」顯示）
 tests/test_pure.py                         ← 純函式 unittest：python3.13 -m unittest discover -s tests
+tests/test_live.py                         ← 停止時轉錄還沒跟上、聲波數值、介面設定、匯出
+tests/test_meetings.py / test_recording.py / test_speakers.py / test_files.py
+                                           ← 會議庫、錄音到存檔、講者標示、上傳與重新轉錄（_app.py 是共用工具）
+tests/test_calendar.py                     ← 匯出的行事曆資訊與整理說明（用假的 EventKit，不碰真的行事曆）
+tests/test_capture.py                      ← 電腦聲音的 capture 斷掉、重連、一直斷時的警告（用假的 helper）
 tests/test_speech.py                       ← 語音偵測、斷句、時間戳、本機解碼參數（用 fixtures/jfk.wav）
 build-cache/ggml-small-q5_1.bin            ← 內建基本模型（build 腳本下載 + SHA256 驗證，gitignored）
 scripts/build-icon.sh                      ← 1024×1024 PNG → icon.icns (用 sips + iconutil)
 scripts/release.sh                         ← 檢查 dmg 已公證 → 傳到 R2（下載用）→ gh release create（備份 + appcast）
-assets/icon.png                            ← 1024×1024 source icon
+assets/icon.png、icon.svg                  ← 1024×1024 來源圖與向量原稿。本體 824，四周留給陰影（macOS 的規格）；平面、單色底
 assets/ggml-silero-v6.2.0.bin              ← 語音偵測模型（Silero VAD，0.9 MB，MIT，直接進 git）
 ~/Library/Logs/Meeting Transcriber/        ← app.log（rotating）+ whisper.log
-.draft.json                                ← 逐字稿自動存檔（同 .config.json 的目錄規則）
+meetings/<id>/                             ← 會議庫（同 .config.json 的目錄規則，source mode 已 gitignore）
+.draft.json                                ← 0.1.16 以前的自動存檔，啟動時搬進會議庫後刪除
 .config.json                               ← backend + onboarding flag 等設定（Groq 金鑰在鑰匙圈，不在這裡）（git-ignored，source mode 在 project root；bundle mode 在 ~/Library/Application Support/Meeting Transcriber/）
 .vocab.local                               ← 自訂詞彙（git-ignored，同上規則）
 .vocab.local.example                       ← 詞彙範本
@@ -58,6 +73,20 @@ coreaudio_tap ─────┘                                                
 
 ## 關鍵設計決策
 
+### 介面
+
+- **兩個視窗**：主視窗（pywebview）和開會時的那一條（`strip.py`）。兩邊各自連 `/events`，狀態以伺服器為準，互相不直接講話。
+- **兩個視窗只出現一個**：開始錄音時主視窗淡出，再用 `NSApp.hide_` 收起（跟 ⌘H 一樣，焦點回到會議，Dock 和 ⌘Tab 叫得回來），那一條設 `canHide = False` 所以留著。規則只有一條：錄音中而且主視窗不在，才顯示那一條（`app.py` 的 `_which_window()`）。例外：沒有系統音權限時主視窗不收，因為警示和「打開系統設定」在上面。錄音期間持有 `NSProcessInfo` activity，免得收起的 App 被 App Nap 拖慢。
+- **沒有標題列**（`mainwindow.py`）：pywebview 會把標題列塗成灰色，而頁面延伸到頂之後，那一塊的點擊全被 WKWebView 收走，macOS 不會開始拖動。所以灰色要自己清掉，拖動由頁面判斷（`app.js` 的 `empty()`：空白處按住移動 3px 以上）再交給 `performWindowDragWithEvent_`。空的 NSToolbar 只是為了把紅綠燈往內移，全螢幕時要藏起來。新增的可點元件如果不是 button、input 這類，要加進 `empty()` 的排除清單。
+- **那一條為什麼不用 pywebview 開**：它要蓋在全螢幕的會議上、點它不能把 App 叫到前面、沒畫東西的地方要讓點擊穿過去。非作用中 App 的 WKWebView 收不到 hover，所以由原生 timer 比對滑鼠位置，再呼叫頁面的 `hover()` 和 `point()`；按鈕的滑過樣式寫在 `.over`，寫 `:hover` 不會生效。頁面用 `{kind: 'area'}` 回報哪一塊算是那一條。
+- **三種顯示方式**（`strip.html` 的 `style` 是使用者最後用的，`now` 是這個螢幕上實際的樣子）：`notch` 貼瀏海（預設）、`time` 只有時間、`caption` 字幕。改了就 `POST /strip` 存起來，下次一樣；設定頁改的走 SSE `strip` 過來。沒有瀏海的螢幕，`notch` 會變成 `time`，但設定不動，接回來就恢復。三種共用一個視窗：頁面送 `{kind: 'place', notch}`，`strip.py` 才搬視窗；`#one` 和 `#log` 也是搬過去共用，不要做兩份。
+- **瀏海**：視窗上緣貼齊螢幕上緣、中線對瀏海中線，尺寸由 `NSScreen` 的 `safeAreaInsets` 和 `auxiliaryTop*Area` 算。`shape()` 自己算寬高，因為要同時告訴 `strip.py` 哪裡算滑到。拖到離上緣 56px 內吸上去、從瀏海往下拉 60px 拿下來，都不用放開滑鼠；字幕下緣可以拉，1 到 5 行。拖曳、拉高的滑鼠位置都由原生 timer 給，不要改用頁面的 pointermove。子元素設了 `visibility: visible` 會蓋過外層的 hidden，所以裡面的規則都要帶 `.notch`。
+- **展開對話**：那一條往上長高約 4 行、可以往回捲，沒有外框，用同一片霧（shader 的 `up`）。視窗固定 880×320，那一列的中線永遠離底邊 110px（`strip.py` 的 `BASE` 和 `strip.html` 的 `BASE` 要一致）。靠近螢幕上緣時展開會先往下讓位，收起再回去。
+- **聲波**：`_bands` 每 100ms 算三個頻段（0 到 1），走 SSE `level`。播放錄音時的波是照文字時間模擬的，不是分析音檔。
+- **漸層**：一個 fragment shader。背景每秒約 12 格、視窗不在前面就停；那一條只在顯示時畫。淡色用高斯往外散，不要加 blur 或遮罩（會切出直邊）；沒聲音時波要淡掉，不要壓成一條線。
+- **文字**都在 `static/text.js`，加字要兩種語言一起加（測試會比對）。不寫死在 HTML 或 JS。選單列與系統對話框的字在 `app.py`（`UI_LOCALIZATION*`、`MENU_EN`）。
+- 所有互動都要有過場；`prefers-reduced-motion` 時關掉。文字對比至少 4.5:1，六組配色都要過。
+
 ### UI 為什麼是 Flask + pywebview，而非 tkinter
 
 macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + pywebview。Flask 在 daemon thread 啟動，pywebview 用 WKWebView 打開 `http://localhost:<隨機 port>/?t=<token>`，視窗關閉 = process 結束。pywebview 也提供 JS API bridge 讓前端能呼叫 native macOS API（權限查詢與請求 / 打開系統設定 / 存檔對話框 / 顯示記錄檔）。
@@ -70,11 +99,15 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 
 ### 系統音：Core Audio process tap（macOS 14.4+）
 
-原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:`。預設輸出裝置換掉（接耳機、藍牙斷線）時 helper 以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。
+原本用 ScreenCaptureKit，要「螢幕錄製」權限、macOS 15 起每月重問。改成 `CATapDescription` + private aggregate device，權限是「僅系統音訊錄製」（`NSAudioCaptureUsageDescription`），不讀畫面。Swift binary 把 float32 PCM 16kHz mono 從 stdout 噴出，stderr 協定 `READY` / `ERROR:` / `NOTE:`（寫進 app.log）。
+
+**aggregate device 的時鐘不能綁正在用的耳機。** AirPods 同時當麥克風和輸出時，綁在它上面的擷取約 2 秒就斷，重開又斷：2026-12 有一場 57 分鐘的會議斷了 814 次，對方的聲音少一半（最可能是每次開始擷取都讓系統重新發布耳機裝置，這點是推論，沒有直接看到）。所以時鐘固定用內建喇叭（tap 錄的是所有程式的輸出，跟時鐘是誰無關），輸出裝置怎麼換都不用重開。有程式在放音卻錄到全零時，helper 依序換 `tap-only`、`output`（預設輸出裝置）；錄到過聲音的時鐘就固定用。3 秒沒有 callback 或取樣率變了就在程序內重建，空窗補靜音，跟麥克風對齊。取樣率要讀 aggregate 的，不能只信 `kAudioTapPropertyFormat`。app.log 會寫用了哪個時鐘、實際取樣率、有聲音的比例、輸出入裝置的變化（只寫類型和編號，不寫名稱和 UID）。
+
+只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。
 
 - 權限查詢走 TCC SPI（同 insidegui/AudioCap 做法），在 helper 內：`--preflight` 不跳視窗、`--request` 跳系統對話框。TCC 把 helper 歸屬到 responsible process（.app），所以從 terminal 直接跑 helper 會以 terminal 的身分查，測試要用 .app。
-- 沒權限時 tap 不報錯，只是沒資料（aggregate device 不會 running），所以 `/start` 先 preflight，denied 就直接顯示警示。
-- `stop()` 不能在 IO queue 上呼叫（`AudioDeviceStop` 會等 IOProc → deadlock），listener 用獨立 queue。
+- 沒權限時 tap 不報錯，只會給全零的聲音，所以 `/start` 先 preflight，denied 就直接顯示警示。
+- `stop()` 不能在 IO queue 上呼叫（`AudioDeviceStop` 會等 IOProc → deadlock），開關裝置都在 `control` queue。
 
 ### 本機轉錄子程序
 
@@ -136,6 +169,10 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 - **`language="en"`**：出現 CJK / 假名（`_CJK_KANA_PUNCT_RE`）= Whisper drift / 幻覺（強制英文不該有中文）。strip 掉那些字,留下真英文,整段都是 CJK 就丟。**這同時讓 prompt chain 保持乾淨,是斷「一個靜音幻覺 chunk 把整場後半雪球成中文亂碼」的關鍵**（長 session 經典失敗模式）。
 - **`auto`**：兩邊都不動（使用者沒宣告語言,中英夾雜可能是真的）。
 
+### 停止錄音與下一場
+
+`/stop` 立刻廣播 `state`，會議變成 `finishing`，等這一場的 chunk 全部轉完（`Session.wait_drained`，不設上限）才算結束。慢的 Mac 可能要一陣子，所以下一場可以先開始：排隊中的 chunk 留在 queue，由同一個 consumer 接著處理，每個 chunk 自己記得屬於哪一場。以前是等 30 秒就放棄，下一次 `/start` 會把剩下的清掉。
+
 ### 語音偵測（Silero VAD）
 
 「有沒有人在講話」一律問 Silero VAD（`_speech_frames`），**不看音量**。舊的 RMS 門檻會把 -38 dBFS 以下的講話整段丟掉，也會把偏小聲的連續講話當成停頓、切成 3.5–5 秒的碎片。用在三個地方：
@@ -150,13 +187,15 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 
 每段記的是「人開始講話」的時間：chunk 第一個 sample 的時間 + 第一個有人聲的 frame。不要用轉錄當下的 `now()`，那會晚一整段（最多 25 秒）再加上排隊時間。
 
+另外每段有 `start` / `end`：在這場錄音檔裡的秒數（暫停的時間不算）。位置由 `RecordingTrack.origin` 記，它是兩個 buffer 共同的最前端，所以**兩路每次都要切掉一樣多**；各切各的，每段會差一個 callback，越錄越歪。`clock` 記每次開始與繼續的時鐘時間，重新轉錄時用它把秒數換回幾點幾分。
+
 ### pywhispercpp 的參數會留到下一次呼叫
 
 `Model.transcribe()` 的參數會一直留著，而 `language` 預設是 `en`。所以 `_pool_transcribe` 每次都要明確傳 `language`（自動偵測傳 `"auto"`）跟 `initial_prompt`（沒有就傳空字串），漏傳會變成固定英文或沿用上一場的設定。
 
 ### EN→ZH 即時翻譯（opt-in）
 
-工具列「🌐 翻譯」toggle（預設關,存 config `translate`,可錄音中即時切 —— 純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_maybe_translate` → `_translate_text`（Groq chat,`TRANSLATE_MODEL`,system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。逐字稿轉成左右兩欄（左原文/右譯文,`_lines` 升級成 `list[dict]` 存 `ts/text/tr/tag`）。
+「開始錄音」下面的「翻成中文」開關（預設關，存 config `translate`，錄音中可以切，純後處理不碰 ASR pipeline）。開啟後 `_transcribe` 在 append 前對轉出的文字呼叫 `_translate_lines`（一個 chunk 切成幾行也只送一次）→ `_maybe_translate` → `_translate_text`（Groq chat，`TRANSLATE_MODEL`，system prompt = 會議口譯英→台灣繁中、保留專有名詞、已是中文則原樣）。畫面上每一句是上面原文、下面翻譯，那一條也是兩行。
 
 關鍵限制:翻譯**一律走 Groq**(需金鑰),與 ASR backend 無關 —— 本機 ASR + 雲端翻譯仍會把文字上傳 Groq。Whisper 內建 translate 只能 X→英文,做不到英→中,所以走 LLM。延遲 = ASR + 翻譯,逐句非逐字。`_format_line` 統一 save/download 的雙語輸出格式。
 
@@ -174,9 +213,49 @@ Whisper 經典 hallucination：對沒信心的 audio（靜音 / off-script / rep
 
 `decode_to_wav16k` 用 macOS 內建 `afconvert`（mp3/m4a/wav/aiff/flac/mp4/mov），失敗才找 ffmpeg（webm/ogg 等）。雲端且 ≤ 24 MB 直接傳原檔；其他情況切成約 10 分鐘一段（在最後 15 秒內最安靜的 100ms 切），逐段轉錄、帶上一段結尾當 prompt，時間戳是檔案內的位置（00:10:00）。
 
-### 逐字稿自動存檔 / 關閉確認
+上傳也會切成多行（講者停頓 1.5 秒或滿 25 秒），每行有 `start` / `end`。
 
-每新增或編輯一行就原子寫入 `.draft.json`；使用者儲存後標成 saved。啟動時有未儲存草稿就詢問恢復或捨棄。錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
+### 會議庫
+
+每次錄音或上傳都是一場會議，存在 `meetings/<id>/meeting.json`，每新增或編輯一行就原子寫入（0600）。
+
+- `_lines` 是「頁面上看到的」：上次 `/clear` 之後每一場的行接在一起。裡面放的是會議裡**同一個 dict**，所以從頁面或從 API 改都會改到同一行。`/clear` 只清頁面，不刪會議。
+- 正在用的會議由 `MeetingStore` 發同一個 dict（live），其他的從磁碟讀。讀改寫都在 `_library.lock` 裡；這把鎖會做磁碟 I/O，**不能在音訊 callback 或持有 `_buf_lock` 時拿**。
+- chunk 自己帶著所屬的會議，晚到的結果不會寫進下一場。
+- 舊的「草稿」變成會議上的 `unsaved` 標記。新介面不再詢問要不要恢復（會議都在清單裡），啟動時直接拿掉標記。
+- 刪除一律移到垃圾桶。`MeetingStore` 只碰 `<root>/<id>/<固定檔名>`，root、id、檔名都會檢查；程式與測試都沒有遞迴刪除，不要加。
+- 錄音中關視窗：`_set_quit_guard` 切換 pywebview 的 `confirm_close`（它在關閉當下才讀），不要用 closing handler 開 dialog（會 deadlock）。
+
+### 保留錄音
+
+chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz 立體聲，左麥克風、右系統音），結束後用 `afconvert` 轉成 m4a（立體聲 48 kbps，1 小時約 18 MB），轉失敗就留 WAV。當機後檔頭的長度是舊的，啟動時依檔案大小修正再轉。設定 `audio_retention`：`keep`（預設）、`30d`（啟動時刪 30 天前的錄音，不動逐字稿）、`off`（不寫）。
+
+重新轉錄（`_retranscribe_meeting`）先收齊新的行，成功才換；換掉的那份連同使用者的修改存進 `versions/`，可以還原。本機轉錄只有一個 worker，錄音優先：有錄音在跑時，上傳與重新轉錄會等。
+
+### 誰在講話
+
+兩路音訊分開錄、混音後只轉錄一次（分開轉錄會讓 Groq 的每日次數加倍）。每段文字再對回兩路音訊，看當時是誰在講，換人就切成兩行，`source` 是 `mic` / `sys` / `""`。
+
+- **回音**：沒戴耳機時對方的聲音會從喇叭進麥克風。用波形的互相關（GCC-PHAT）判斷：同一個聲音會有尖峰（實測 6 以上，多半 10–12），兩個人同時講不會（5.7 以下）。有回音時估它的音量，麥克風要明顯更大聲才算有人在講。
+- **切點**：Whisper 常把一來一往併成一段，時間也不準，所以照兩邊講話長度的比例把字分過去，優先切在標點（`_deal`）。
+- 整塊判斷完才切：幻覺、迴圈的過濾看整個 chunk，不然單獨一句「OK.」會被當成幻覺丟掉。
+- **面對面開會**：系統音沒有人聲（`in_person: true`），大家都在麥克風上，`mic` 不等於「我」，介面不能標。系統音中途放棄後（`sys_lost_at`）的行 `source` 是空的。
+
+### 匯出：App 不做摘要
+
+使用者把逐字稿連同背景資料貼給 AI，由它寫摘要、決定和待辦。背景資料（行事曆、人名、詞彙）會讓人名和用詞更準。兩個開關預設都關，不動的話匯出跟以前一樣，開關只記到 App 關閉為止：
+
+- **會議資訊**（`details`）：名稱、時間、詞彙，加上行事曆那一筆的名稱、排定時間、受邀的人。
+- **給 AI 的整理說明**（`brief`）：放在最前面，並把內容分成「背景資料」和「逐字稿」。只提這次匯出真的有的東西（沒有標「我／對方」就不解釋）。介面上不要用 agent 這個字。
+
+行事曆（`calendar_events.py`）：
+
+- 用 pyobjc 的 `objc.loadBundle` 讀 EventKit，沒有新套件。勾了「會議資訊」才 import 和載入，啟動和錄音都不會碰到。
+- 每次匯出都重查，不存進會議：依錄音時間找，改會議名稱不影響。時間只信 `clock`，匯入的檔案和舊草稿沒有，就不查。
+- 挑選：重疊最多的；差距在兩成以內算一樣好，依序看使用者有沒有受邀、人數、時間吻合。整天的、取消的、使用者拒絕的都不算。
+- 只帶名稱、時間、人名。名稱裡的連結和 email 會拿掉，只有 email 的人取 @ 前面那段，會議室不列。
+- 任何問題（沒權限、沒有事件、失敗、超過 3 秒）都只是不附行事曆，匯出照常。選單會說明這次有沒有附。
+- 只有按選單裡的「開啟」才會跳 macOS 的詢問。Info.plist 沒有用途說明時（source mode）不會問，選單顯示讀不到。
 
 ### 金鑰驗證
 
@@ -212,6 +291,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 
 ### Flask 設定
 
+- `MT_DATA_DIR` 可以把設定、會議庫、log 全部指到別的資料夾，測試與試跑一律要設，不要碰到真的會議
 - 隨機 port（`MT_PORT` 可指定），threaded，daemon thread
 
 ### Build / 簽章流程
@@ -219,7 +299,7 @@ Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），�
 跑 `./scripts/build-app.sh`：icon → 內建模型（checksum）→ Swift helper → py2app → `sign-and-package.sh`。
 
 - 簽章由內而外逐一簽每個 Mach-O（dylib、.so、`MacOS/python`、Swift helper）→ Python.framework → app，全部開 hardened runtime。不用 `--deep`（公證會擋沒 runtime / timestamp 的巢狀 binary）。
-- `DEVELOPER_ID="Developer ID Application: …"` 時加 timestamp、用 `entitlements.plist`（只有麥克風）；再設 `NOTARY_PROFILE`（`xcrun notarytool store-credentials` 建的 profile）會公證 app + dmg 並 staple。
+- `DEVELOPER_ID="Developer ID Application: …"` 時加 timestamp、用 `entitlements.plist`（麥克風和行事曆）；再設 `NOTARY_PROFILE`（`xcrun notarytool store-credentials` 建的 profile）會公證 app + dmg 並 staple。
 - 沒設時是 ad-hoc 開發版，用 `entitlements-dev.plist`：ad-hoc 沒有 Team ID，hardened runtime 會拒絕載入 Python.framework（"different Team IDs"），所以開發版多一個 disable-library-validation。開發版每次 build 簽章都變，build 腳本會 `tccutil reset AudioCapture / Microphone`。
 - `RESET_ONBOARDING=1 ./scripts/build-app.sh` 才會清 onboarding flag；`RESET_TCC=1` 才會清權限（會連 /Applications 的正式版權限一起清，因為是同一個 Bundle ID）。
 - Bundle ID（`setup.py` 的 `BUNDLE_ID`）第一個公證版發出後就不能改，改了使用者要全部重新授權。
@@ -254,7 +334,6 @@ Services Agreement 明訂禁止用客戶 input 訓練。但音訊仍會經 Groq 
 
 - 整體 UI / branding rebrand — gradient / glow / motion，更 fancy 的視覺
 - 換 fancy 名字
-- LLM summary / action items
-- Speaker diarization
+- Speaker diarization（目前只分麥克風與系統音兩邊，分不出同一邊的不同人）
 - 匯出 docx
 - Chunk 參數 UI 化（CHUNK_DURATION / PAUSE_DURATION 等）

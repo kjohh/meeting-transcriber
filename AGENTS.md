@@ -16,7 +16,7 @@
 
 ```
 app.py                                     ← Flask + pywebview entry，所有後端邏輯
-static/index.html                          ← 前端單檔（含 CSS / JS）
+static/、strip.py                          ← 前端：主視窗與開會時的那一條，細節見 CLAUDE.md「介面」
 setup.py                                   ← py2app 打包設定
 requirements.txt                           ← Python deps
 native/Sources/coreaudio_tap/main.swift    ← ScreenCaptureKit 系統音擷取

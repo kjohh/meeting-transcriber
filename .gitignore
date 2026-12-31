@@ -13,4 +13,6 @@ icon.icns
 build-cache/
 .draft.json
 .draft.json.tmp
+.draft.json.unreadable
+meetings/
 .wrangler/
