@@ -73,6 +73,20 @@ class Echo(Base):
             act = lab.analyse(place(5, (0.2, me)), place(5, (0.2, them)))
             self.assertEqual(K.label([seg(0.2, 3.5, "some words")], act)[0].source, want)
 
+    def test_a_block_shorter_than_the_delay(self):
+        """The end of a stored recording, or of a 120 s piece of it: any
+        length can come up, and one that failed took the whole job with it."""
+        for lag in (0.2, 0.4):
+            lab = K.SourceLabeler(A._speech_frames)
+            sys = place(8, (1, self.them))
+            self.assertTrue(lab.analyse(through_the_room(sys, lag), sys).echo)
+            for frames in range(1, 16):
+                rest = self.them[: frames * K.FRAME]
+                with self.subTest(lag=lag, frames=frames):
+                    self.assertEqual(len(lab.analyse(rest, rest).mic), frames)
+                lab._age = 0
+        np.testing.assert_allclose(K.SourceLabeler._spread(np.ones(3), 2 * K.FRAME), [0, 0, 1])
+
     def test_echo_path_is_remembered_for_a_short_answer(self):
         lab = K.SourceLabeler(A._speech_frames)
         sys = place(8, (1, self.them))

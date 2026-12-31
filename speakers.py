@@ -175,7 +175,7 @@ class SourceLabeler:
         shift = int(np.floor(lag / FRAME))
         d = np.zeros_like(es)
         if shift >= 0:
-            d[shift:] = es[: len(es) - shift]
+            d[shift:] = es[: max(0, len(es) - shift)]   # the block can be shorter than the delay
         else:
             d[:shift] = es[-shift:]
         d[1:] = np.maximum(d[1:], d[:-1])  # the lag falls between two frames
