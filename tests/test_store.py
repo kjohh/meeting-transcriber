@@ -227,5 +227,27 @@ class PowerCut(AppCase):
         self.get("/meetings/20260102-000000-aaaaaa", 404)
 
 
+class Deleting(AppCase):
+    def test_a_meeting_deleted_while_its_audio_is_converted_stays_away(self):
+        m = self.library.create(ended=meetings.now_iso())
+        write_wav(os.path.join(self.library.dir(m["id"]), MA.WAV), np.stack([noise(1, -30)] * 2, 1))
+        m["audio"] = {"file": MA.WAV, "channels": 2, "state": "converting"}
+        self.library.save(m)
+        real, started = MA.encode_m4a, threading.Event()
+
+        def encode(*a):
+            real(*a)
+            started.set()
+            time.sleep(0.3)
+
+        with mock.patch.object(MA, "encode_m4a", encode):
+            A._convert_audio(m)
+            started.wait(10)
+            self.assertEqual(self.http.delete(f"/meetings/{m['id']}").status_code, 200)
+            self._wait_idle()
+        self.assertEqual(self.sent("meeting"), [])
+        self.assertEqual(self.sent("meeting_deleted"), [{"id": m["id"]}])
+
+
 if __name__ == "__main__":
     unittest.main()

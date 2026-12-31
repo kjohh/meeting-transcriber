@@ -84,6 +84,21 @@ class Library(AppCase):
         self.assertEqual([l["text"] for l in self.on_disk(mid)["lines"]], ["the plan", "second"])
         self.assertEqual(self.http.patch(f"/meetings/{mid}/lines/2", json={"text": "x"}).status_code, 404)
 
+    def test_a_line_that_reads_differently_by_now_is_not_changed(self):
+        mid = self.stored(line("one", tr="一", start=0.0), line("two", start=2.55))
+        url = f"/meetings/{mid}/lines/1"
+        was = {"text": "two", "tr": "", "start": 2.55}
+        for index, seen in ((1, {**was, "text": "zwei"}), (1, {**was, "tr": "二"}), (1, {**was, "start": 2.0}),
+                            (0, was), (2, was)):
+            r = self.http.patch(f"/meetings/{mid}/lines/{index}", json={"text": "TWO", "was": seen})
+            self.assertEqual((r.status_code, r.json["ok"]), (409, False), seen)
+        self.assertEqual([l["text"] for l in self.on_disk(mid)["lines"]], ["one", "two"])
+        for bad in ("two", {}, {"ts": "x"}, []):
+            self.assertEqual(self.http.patch(url, json={"text": "TWO", "was": bad}).status_code, 400)
+        self.assertEqual(self.http.patch(url, json={"text": "TWO", "was": was}).status_code, 200)
+        self.assertEqual(self.http.patch(url, json={"text": "Two"}).status_code, 200)   # the caller vouches for it
+        self.assertEqual([l["text"] for l in self.on_disk(mid)["lines"]], ["one", "Two"])
+
     def test_export(self):
         mid = self.stored(line("Hello", tr="你好"), title="A/B: plan", when=datetime(2026, 1, 2, 9, 5))
         txt = self.http.get(f"/meetings/{mid}/export?format=txt")
@@ -393,6 +408,17 @@ class Versions(AppCase):
         self.assertEqual(texts, {"the old", "new"})     # so restoring can be undone
         self.post(f"/meetings/{mid}/versions/{v['id']}/restore")
         self.assertEqual(len(self.library.versions(mid)), 2)  # and doesn't pile up copies
+
+    def test_says_which_one_is_on_the_page(self):
+        mid = self.stored("one")
+        for text in ("two", "three"):
+            self.library.replace_lines(mid, [line(text)])
+        versions = lambda: {v["lines"][0]["text"]: v for v in self.get(f"/meetings/{mid}/versions")["versions"]}
+        for text in ("one", "two", "three", "one"):     # each can be reached from any other
+            if text in versions():
+                self.post(f"/meetings/{mid}/versions/{versions()[text]['id']}/restore")
+            self.assertEqual(self.on_disk(mid)["lines"][0]["text"], text)
+            self.assertEqual({t for t, v in versions().items() if not v["current"]}, {"one", "two", "three"} - {text})
 
     def test_nothing_changes_when_the_old_version_cannot_be_kept(self):
         mid = self.stored("old")

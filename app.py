@@ -881,9 +881,12 @@ def _meeting_summary(m: dict) -> dict:
 
 
 def _broadcast_meeting(m: dict):
-    """Tell the page that a meeting is new or has changed (not its lines)."""
+    """Tell the page that a meeting is new or has changed (not its lines).
+    Background work may still hold one that the user has deleted: the page
+    would list it again."""
     with _library.lock:
-        _broadcast("meeting", _meeting_summary(m))
+        if _library.exists(m["id"]):
+            _broadcast("meeting", _meeting_summary(m))
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -2782,11 +2785,24 @@ def _busy(mid: str):
 
 @app.route("/meetings/<mid>/lines/<int:index>", methods=["PATCH"])
 def route_meeting_line(mid, index):
-    with _library.edit(mid) as m:
-        if index >= len(m["lines"]):
+    """Change "text" and/or "tr" of a line. "was" is the line as the caller
+    knows it, {"text", "tr", "start"} or some of these: if it reads differently
+    by now (transcribed again meanwhile), nothing is written and the answer is
+    409. Without "was" the caller vouches for the index, and the last one wins."""
+    data = request.get_json(silent=True) or {}
+    was = data.get("was")
+    if was is not None and not (isinstance(was, dict) and was and set(was) <= {"text", "tr", "start"}):
+        return jsonify({"ok": False, "error": "bad was"}), 400
+    with _library.lock:
+        lines = _library.get(mid)["lines"]
+        line = lines[index] if index < len(lines) else None
+        if was is not None and (line is None or any(line[k] != v for k, v in was.items())):
+            return jsonify({"ok": False, "error": "這一句的內容已經換過，沒有改到"}), 409
+        if line is None:
             return jsonify({"ok": False, "error": "index out of range"}), 404
-        line = m["lines"][index]
-        _edit_line(line, request.get_json(silent=True) or {})
+        with _library.edit(mid) as m:
+            line = m["lines"][index]
+            _edit_line(line, data)
     return jsonify({"ok": True, "line": line})
 
 
