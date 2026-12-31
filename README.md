@@ -71,6 +71,10 @@ DEVELOPER_ID="Developer ID Application: HAO HSIANG HSIA (R7RB39B5XN)" NOTARY_PRO
 
 ## 主要功能
 
+- **會議清單**：每次錄音或匯入都是一場會議，自動存檔，可以搜尋、改名、刪除（移到垃圾桶）
+- **保留錄音**：點一句就從那裡播放，也可以整場重新轉錄。可以改成只留 30 天或不保留
+- **分得出誰說的**：線上會議每一句標上「我」或「對方」。同一邊的不同人分不出來
+- **錄音時不佔畫面**：主視窗收起，改在瀏海顯示時間，也可以換成只有時間或字幕
 - **三種語言模式**：`自動`（預設，Whisper 逐段自動偵測，純英文 / 純中文 / 混合都不用先設定）/ `強制中文`（force `language="zh"` + bilingual prompt 範例 prime decoder + 本機換 Breeze ASR，適合中文 / 中英夾雜會議）/ `強制英文`
 - **Silence-aware chunking**：句子不會被死板的計時器切兩半。25 秒上限或 1.5 秒靜音偵測才切片
 - **Repetition trim**：Whisper 經典的「同句重複 N 次」hallucination 自動截斷為最多 2 次
@@ -82,15 +86,11 @@ DEVELOPER_ID="Developer ID Application: HAO HSIANG HSIA (R7RB39B5XN)" NOTARY_PRO
 - **原生 Save 對話框**：透過 pywebview JS API bridge 呼叫 macOS save panel
 - **權限自動偵測**：onboarding 內 polling 系統音訊權限（helper `--preflight`）+ `AVCaptureDevice.authorizationStatus`，授權完成瞬間顯示綠 ✓
 
-## UI 狀態機
+## 錄音中的操作
 
-| 狀態 | Record | New | lang/backend | Upload/Vocab | Save |
-|---|---|---|---|---|---|
-| 待機（剛開或 New 後）| ● 開始 | – | ✓ | ✓ | – |
-| 錄音中 | ⏸ 暫停 | – | – | – | – |
-| 暫停 | ▶ 繼續 | ✓ | – | – | ✓ |
-
-session 期間語言 / backend 鎖定（避免「UI 改了但 in-flight session 不適用」的假切換）。Pause 中可 Save 中途進度或按 New 結束 session。
+- **待機**：「開始錄音」或「匯入」。每一場都自動存進會議清單，不用另外存檔。
+- **錄音中**：可以暫停、繼續、結束。轉錄方式會鎖住，結束後才能換；語言在本機模式也會鎖住，雲端模式可以換；詞彙隨時能加，下一句就生效；翻譯可以隨時開關。
+- **結束後**：剩下的幾句在背景轉完，這時就可以開始下一場。
 
 ## 技術細節
 
@@ -105,7 +105,7 @@ session 期間語言 / backend 鎖定（避免「UI 改了但 in-flight session 
 
 ## 未來計畫
 
-詳細待辦見 [TODO.md](TODO.md)。整體 UI / branding rebrand + Apple Developer 帳號簽章是計劃中下一階段。
+詳細待辦見 [TODO.md](TODO.md)。
 
 ## 致謝
 

@@ -271,15 +271,13 @@ chunk worker 每 0.1 秒把 buffer 裡新的部分寫進 `audio.wav`（16 kHz �
 
 Mic 偵測 fallback：若 `_micTestRunning`（sd.InputStream 已成功開），即使 AVFoundation 回 not-granted 也視為已授權（stream 開得起來表示授權真的有）。
 
-## UI 狀態機
+## 錄音中的操作
 
-| 狀態 | Record | New | lang/backend | Upload/Vocab | Save |
-|---|---|---|---|---|---|
-| 待機（Idle） | ● 開始 | – | ✓ | ✓ | – |
-| Active（recording, !paused）| ⏸ 暫停 | – | – | – | – |
-| Paused | ▶ 繼續 | ✓ | – | – | ✓ |
+- **待機**：「開始錄音」或「匯入」。每一場都自動存進會議清單，不用另外存檔。
+- **錄音中**：可以暫停、繼續、結束。轉錄方式會鎖住，結束後才能換；語言在本機模式也會鎖住，雲端模式可以換；詞彙隨時能加，下一句就生效；翻譯可以隨時開關。
+- **結束後**：剩下的幾句在背景轉完，這時就可以開始下一場。
 
-`recording` global 在 Active + Paused 都是 `true`。`sessionInProgress = recording`，`activeRecording = recording && !paused`。整個 session 期間 lang/backend selector 鎖定 — 切換中途不會生效，所以乾脆禁用。
+`recording` 在錄音中和暫停中都是 `true`，鎖定規則在 `app.js` 的 `locked`。
 
 ## 開發注意事項
 
@@ -332,7 +330,6 @@ Services Agreement 明訂禁止用客戶 input 訓練。但音訊仍會經 Groq 
 
 ## 未來計畫（已知，別主動做）
 
-- 整體 UI / branding rebrand — gradient / glow / motion，更 fancy 的視覺
 - 換 fancy 名字
 - Speaker diarization（目前只分麥克風與系統音兩邊，分不出同一邊的不同人）
 - 匯出 docx

@@ -4,13 +4,18 @@
 
 狀態：`TODO`（要做）/ `WIP`（進行中）/ `Done` / `Maybe`（再考慮）
 
+## 0.2.0 還沒用真的環境試過
+
+| 類型 | 描述 | 狀態 |
+| --- | --- | --- |
+| 驗證 | 戴真的藍牙耳機（AirPods）開會，對方的聲音不會中斷 | TODO |
+| 驗證 | 匯出「會議資訊」時讀真的行事曆（目前只用假的 EventKit 測過） | TODO |
+
 ## 下一階段（自己主導）
 
 | 類型 | 描述 | 狀態 |
 | --- | --- | --- |
-| Rebrand | 整體 UI 重新設計 — 漸層 / 光暈 / 動態效果,做成完整的視覺作品 | TODO |
 | Rebrand | 換 fancy 一點的產品名稱(目前還叫 Meeting Transcriber) | TODO |
-| Distribution | Rebrand 成熟後註冊 Apple Developer Program,正式簽章 + Notarization → 解決月度 TCC re-prompt | Maybe |
 
 ## 等使用者回饋
 
@@ -18,24 +23,13 @@
 | --- | --- | --- |
 | Bug / 優化 | 等實際給朋友試之後再回收回饋,排優先序 | — |
 
-## UI/UX 小改（之前討論待辦,跟 rebrand 一起做也可)
-
-| 類型 | 描述 | 狀態 |
-| --- | --- | --- |
-| UX | 錄音中關 app 時跳警示確認(避免誤關丟資料)。實作用 pywebview 的 closing callback + confirm dialog | TODO |
-| UX | 按 New 時跳 confirm dialog(transcript 非空時) | TODO |
-| UX | Save 視覺更突出,New 視覺更次要 | TODO |
-| UX | Disabled 控制項加 tooltip 解釋為什麼鎖 | TODO |
-| UX | Download modal 依當前 language 只顯示需要的模型 | TODO |
-| UX | macOS 月度授權 prompt:在 status bar 或一次性 modal 提醒「正常,按允許即可」 | TODO |
-
 ## 產品功能（跟「給誰用」無關,純功能擴充)
 
 | 類型 | 描述 | 狀態 |
 | --- | --- | --- |
 | Feature | LLM summary / action items 整理(可走 Ollama 本地或 Groq) | Maybe |
 | Feature | Speaker diarization(多人會議區分發言者) | Maybe |
-| Feature | 匯出 docx / markdown(不只 .txt) | Maybe |
+| Feature | 匯出 docx(.txt 和 .md 已經有) | Maybe |
 | Feature | Chunk 參數做成 UI 設定(CHUNK_DURATION / PAUSE_DURATION) | Maybe |
 
 ## 已知 bug / 觀察
@@ -46,6 +40,18 @@
 (暫無)
 
 ## Done
+
+### 0.2.0
+- 整體 UI 重新設計、新 icon、六種配色、中英介面
+- 會議清單、保留錄音、重新轉錄、標示「我／對方」
+- 錄音時改用瀏海、只有時間或字幕
+- 匯出可附會議資訊、行事曆、給 AI 的整理說明
+
+### 原本的 UX 待辦
+- 錄音中關視窗會先確認(0.1.13)
+- 鎖住的設定會說明原因(「錄音中不能改，結束後再換」)
+- 不再需要:New 的確認、Save / New 的視覺輕重(每場自動存，沒有 New 了)、模型下載視窗(改成背景下載)、macOS 月度授權提醒(0.1.13 起不用螢幕錄製權限)
+- Developer ID 簽章 + 公證(0.1.13)
 
 ### 安裝 / 打包
 - py2app 打包成 self-contained .app(139MB,不含模型)
