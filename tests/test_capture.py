@@ -75,7 +75,7 @@ class Capture(AppCase):
         self.assertEqual(self.said(), [(True, None)] * 3 + [(False, "unstable"), (True, None)])
 
     def test_it_is_said_again_while_it_goes_on(self):
-        self.run_helper(7, 1.1, SYS_REMIND=2.0)
+        self.run_helper(10, 1.1, SYS_REMIND=2.0)
         self.assertGreaterEqual(self.said().count((False, "unstable")), 2)
         self.assertEqual(self.said()[3:].count((True, None)), 0)
 

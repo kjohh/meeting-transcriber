@@ -119,7 +119,7 @@ macOS 系統 Python 的 Tk (8.5) 在 dark mode 下渲染全黑，故走 Flask + 
 
 只有綁 `output` 時，輸出裝置換掉 helper 才會以 exit 2 結束，由 `_sys_capture_supervisor` 重新 spawn。每次重啟對方的話會少約 1 秒，所以已經開始過的 capture 斷掉時立刻重 spawn，並把跑了多久、exit code、stderr 寫進 app.log（`system audio: capture ended after …`）。30 秒內斷 3 次就廣播 `sys_audio {ok: false, why: "unstable"}`，視窗和字幕條會說「電腦的聲音一直中斷」：聲音缺一半時 Whisper 會編出不相干的句子，看起來像模型很差，實際上是沒錄到。連續 15 秒沒斷才解除。helper 在程序內重建（`DROP:`）也算一次。
 
-helper 自己重建後，會把中斷的時間整段補成零送出來。中斷期間 chunk worker 照樣依麥克風的長度往前切，所以切掉但對方那路還沒到的長度記在 `_sys_owed`，之後收到的先扣掉，否則同一段時間算兩次，之後的時間都會偏晚。重新 spawn 的不會補，由 `_align_sys_buf` 對齊，同時把 `_sys_owed` 歸零。
+helper 自己重建後，會把中斷的時間整段補成零送出來。中斷期間 chunk worker 照樣依麥克風的長度往前切，所以切掉但對方那路還沒到的長度記在 `_sys_owed`，之後收到的先扣掉，否則同一段時間算兩次，之後的時間都會偏晚。**只有超過 0.3 秒沒收到資料才算中斷**：兩個裝置的時鐘本來就會慢慢拉開，那種差距 helper 不會補，當成欠的去扣，每一段都會丟掉對方的聲音。切的當下還分不出來時先記在 `_sys_short`，等下一筆資料來了才決定。重新 spawn 的不會補，由 `_align_sys_buf` 對齊，同時把 `_sys_owed` 歸零。
 
 其他情況（都在 `_sys_capture_supervisor` 和 `SysAudio`）：
 

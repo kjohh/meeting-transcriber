@@ -228,6 +228,47 @@ class Mic(FakeDevices):
                     a, b = self.clicks(side)
                     self.assertAlmostEqual(b - a, second - first, delta=0.3)
 
+    def test_a_capture_whose_clock_is_slower_loses_nothing(self):
+        """No two devices keep the same time. Far more of it here than in life."""
+        sent = [0]
+
+        def slower(watch):
+            began = time.monotonic()
+            while not watch.stop.wait(0.02):
+                while sent[0] < (time.monotonic() - began) * 9:
+                    sent[0] += 1
+                    A._add_sys(watch, np.full(BLOCK, sent[0] / 1000, np.float32).tobytes())
+        with mock.patch.multiple(A, _sys_capture_supervisor=slower, CHUNK_DURATION=1.5, OVERLAP=0.1,
+                                 _best_cut_index=lambda a: None):
+            self.record()
+            time.sleep(12)
+            self.post("/stop")
+        got = np.bincount(np.round(self.tracks()[1] * 1000).astype(int), minlength=sent[0] + 1)
+        self.assertGreater(sent[0], 90)
+        # The last half second is not always worth a chunk (_flush_pending_audio).
+        self.assertEqual([n for n in range(1, sent[0] - 6) if got[n] < BLOCK], [])
+
+    def test_a_chunk_cut_right_after_the_capture_broke_off(self):
+        """Only its next data tells whether it is away or its clock is slow."""
+        def cut(sa, ma):
+            A._recording = False
+            return ma
+        for away in (True, False):
+            with self.subTest(away=away):
+                watch = A.SysAudio(threading.Event())
+                watch.connected = True
+                A._mic_buf[:], A._sys_buf[:] = [np.zeros(2 * SR, np.float32)], [np.zeros(16 * BLOCK, np.float32)]
+                with mock.patch.multiple(A, CHUNK_DURATION=2.0, OVERLAP=0.0, _mix_buffers=cut, _best_cut_index=lambda a: None,
+                                         _recording=True, _sys_audio=watch, _sys_owed=0, _sys_short=0,
+                                         _sys_last=time.monotonic() - 0.1):
+                    A._cut_chunks(None, A.RecordingTrack())
+                    self.assertEqual((sum(map(len, A._mic_buf)), sum(map(len, A._sys_buf))), (0, 0))
+                    if away:
+                        A._sys_last -= 1.4
+                    # 1.4 s later, all that was missed; or simply the next 0.1 s
+                    A._add_sys(watch, bytes((18 if away else 1) * BLOCK * 4))
+                self.assertEqual(sum(map(len, A._sys_buf)), (14 if away else 1) * BLOCK)
+
     def test_stopped_while_the_next_device_is_slow_to_open(self):
         """It opens when the next recording has begun, which has its own."""
         real, opened = Stream.start, []
