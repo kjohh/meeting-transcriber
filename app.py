@@ -5598,7 +5598,7 @@ if __name__ == "__main__":
                 recording_now["activity"] = None
             if on and tuck:
                 mainwindow.tuck()
-            elif on:
+            else:
                 mainwindow.stay()
             _which_window()
         AppHelper.callAfter(_do)

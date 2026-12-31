@@ -46,7 +46,10 @@ def _safe(f):
             f(self, *args)
         except Exception:
             log.exception("the window can't be drawn in")
-            self.fail("see above")
+            try:
+                self.fail("see above")
+            except Exception:
+                log.exception("and it can't fade either")
     return call
 
 
@@ -199,14 +202,26 @@ class _Swallow(NSObject):
             self.fail("no WebGL")
 
     def late_(self, _):
+        _safe(_Swallow.late)(self)
+
+    @objc.python_method
+    def late(self):
         if not self.shown:
             self.fail("not ready in time")
 
     def over_(self, _):
+        _safe(_Swallow.over)(self)
+
+    @objc.python_method
+    def over(self):
         self.close()
         self.plan[2]()
 
     def unused_(self, _):
+        _safe(_Swallow.unused)(self)
+
+    @objc.python_method
+    def unused(self):
         if self.plan is None:
             self.close()
 
@@ -221,17 +236,21 @@ class _Swallow(NSObject):
 
     @objc.python_method
     def close(self):
+        """Never raises: whoever calls it still has the main window to see to."""
         global _current
         if self.gone:
             return
         self.gone = True
         if _current is self:
             _current = None
-        NSObject.cancelPreviousPerformRequestsWithTarget_(self)
-        self.view.setNavigationDelegate_(None)
-        self.view.configuration().userContentController().removeAllScriptMessageHandlers()
-        self.window.orderOut_(None)
-        self.window.close()
+        try:
+            self.window.orderOut_(None)
+            NSObject.cancelPreviousPerformRequestsWithTarget_(self)
+            self.view.setNavigationDelegate_(None)
+            self.view.configuration().userContentController().removeAllScriptMessageHandlers()
+            self.window.close()
+        except Exception:
+            log.exception("something is left of the window's picture")
         # A callback that never comes may keep this object, but not the page.
         self.view = self.window = None
 
@@ -239,10 +258,10 @@ class _Swallow(NSObject):
 def prepare(window, page: str):
     """Get ready for run(). *page*: what is in static/swallow.html."""
     global _current
-    cancel()
-    if AppKit.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion():
-        return
     try:
+        cancel()
+        if AppKit.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion():
+            return
         new = _Swallow.alloc().init().setup(window, page)
         _current = None if new.gone else new
     except Exception:

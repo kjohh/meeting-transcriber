@@ -107,25 +107,28 @@ function drawList() {
     [...box.children].forEach(e => e !== pick && e.remove());
     pick.insertAdjacentHTML('afterend', html || (S.hits ? `<h2>${esc(tx('none', S.q))}</h2>` : ''));
   });
-  for (const id of S.picked) if (!find(id)) S.picked.delete(id);
+  const seen = new Set(rows.map(([m]) => m.id));
+  for (const id of S.picked) if (!seen.has(id)) S.picked.delete(id);      // or they'd be deleted unseen
   drawPicked();
   drawPick();
 }
 /* Command adds one or takes it away, Shift takes all from the last one clicked
-   to this, a plain click opens. The meeting on screen counts as the first. */
+   to this, a plain click opens. The meeting on screen counts as the first, also
+   when the app went there by itself: see load(). */
 function pick(id, range) {
   const ids = $$('.m').map(e => e.dataset.m);
   if (!S.picked.size && S.view === 'meeting' && ids.includes(S.cur) && (range || S.cur !== id)) S.picked.add(S.cur);
   if (range) {
-    const [a, b] = [ids.indexOf(S.anchor), ids.indexOf(id)].sort((x, y) => x - y);
-    S.picked = new Set(ids.slice(Math.max(0, a), b + 1));
+    const from = [S.anchor, S.cur, id].find(i => ids.includes(i));          // it may be gone, or not found
+    const [a, b] = [ids.indexOf(from), ids.indexOf(id)].sort((x, y) => x - y);
+    S.picked = new Set(ids.slice(a, b + 1));
   } else {
     S.picked.has(id) ? S.picked.delete(id) : S.picked.add(id);
     S.anchor = id;
   }
   drawPicked();
 }
-function unpick() { S.picked.clear(); drawPicked(); }
+function unpick() { S.picked.clear(); S.anchor = S.cur; drawPicked(); }
 function drawPicked() {
   const n = S.picked.size;
   $$('.m').forEach(e => { e.classList.toggle('on', S.picked.has(e.dataset.m)); e.setAttribute('aria-pressed', S.picked.has(e.dataset.m)); });
@@ -240,7 +243,7 @@ async function load(id, jumpTo) {
   const n = ++opening, missed = [], before = find(id);
   stopAudio();
   menusOff();
-  S.cur = id;
+  S.cur = S.anchor = id;
   drawPick();
   $('.m[aria-current=true]')?.scrollIntoView({block: 'nearest', behavior: still.matches || document.hidden ? 'instant' : 'smooth'});
   catching.add(missed);

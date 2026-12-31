@@ -172,6 +172,29 @@ class Going(unittest.TestCase):
         spin(1)
         self.assertEqual((self.window.asked, mainwindow.away()), (1, False))
 
+    def test_stopped_on_the_way(self):
+        """Neither the window nor the strip would be there."""
+        for moment, there in (("before the picture", lambda: swallow.prepared()),
+                              ("while it plays", lambda: self.window.asked == 0)):
+            with self.subTest(moment):
+                mainwindow.tuck()
+                self.until(there)
+                mainwindow.stay()
+                self.assertFalse(swallow.prepared())
+                spin(1)
+                self.assertEqual((self.window.asked, mainwindow.away(), self.seen), (1, False, []))
+
+    def test_stopped_while_it_fades(self):
+        """And the end of that fade doesn't take the window of the next recording."""
+        self.hole = None
+        mainwindow.tuck()
+        mainwindow.stay()
+        self.chrome.tucking = True          # as when the next one has just begun
+        spin(0.5)
+        self.assertFalse(mainwindow.away())
+        mainwindow.stay()
+        self.assertEqual(self.window.asked, 1)
+
     def test_not_recording_after_all(self):
         mainwindow.prepare()
         mainwindow.stay()
@@ -215,12 +238,75 @@ class Going(unittest.TestCase):
             spin(0.4)
             self.seen.clear()
 
+    def test_fades_when_the_place_to_go_to_is_unknown(self):
+        """No screen, for one."""
+        def nowhere():
+            raise IndexError
+        self.chrome.mouth = nowhere
+        with self.assertLogs("mt", "ERROR"):
+            self.fades()
+
     def test_frames_that_stop_on_the_way(self):
         """The display goes to sleep: the window goes all the same."""
         self.chrome.page = UNSEEN.replace("const step = now => {", "const step = now => { if (now - began > 100) return;")
         mainwindow.tuck()
         self.until(lambda: self.seen == [True])
         self.assertFalse(swallow.prepared())
+
+
+class Contained(unittest.TestCase):
+    """Whatever goes wrong stays in there. No window is made."""
+
+    def setUp(self):
+        def broken(*_):
+            raise RuntimeError
+        self.broken = broken
+        s = self.swallow = swallow._Swallow.alloc().init()
+        s.of = s.view = s.window = s.frame = s.screen = mock.MagicMock()
+        s.loaded = s.taken = s.begun = s.shown = s.gone = False
+        s.shot, s.at = None, 0.0
+        s.plan = (None, broken, broken, broken)
+
+    def test_the_picture(self):
+        s = self.swallow
+        for name, call in {"told": lambda: swallow._safe(swallow._Swallow.told)(s, "shown"),
+                           "late": lambda: s.late_(None), "over": lambda: s.over_(None)}.items():
+            with self.subTest(name), self.assertLogs("mt", "ERROR"):
+                s.gone = s.shown = False
+                s.window = s.view = mock.MagicMock()
+                call()
+
+    def test_closing_it(self):
+        """What was to happen next still does."""
+        s, said = self.swallow, []
+        s.plan = (None, None, None, lambda: said.append("instead"))
+        s.window.orderOut_ = self.broken
+        with self.assertLogs("mt", "ERROR"):
+            s.late_(None)
+        self.assertEqual((said, s.gone), (["instead"], True))
+
+    def test_preparing_it(self):
+        with mock.patch.object(swallow, "AppKit") as ak, self.assertLogs("mt", "ERROR"):
+            ak.NSWorkspace.sharedWorkspace = self.broken
+            swallow.prepare(None, "")
+        self.assertFalse(swallow.prepared())
+
+    def test_the_main_window(self):
+        c = mainwindow._Chrome.alloc().init()
+        c.window, c.tucking, c.mouth, c.page, c.on_away = mock.MagicMock(), False, None, "", None
+        c.window.styleMask.return_value, c.window.isMiniaturized.return_value = 0, False
+        with mock.patch.object(mainwindow, "AppKit") as ak:
+            ak.NSApp.isHidden.return_value, ak.NSWindowStyleMaskFullScreen = False, 1 << 14
+            ak.NSAnimationContext.beginGrouping = self.broken
+            with self.assertLogs("mt", "ERROR"):
+                c.tuck()
+            ak.NSApp.hide_.assert_called_once()             # it goes without fading
+            ak.NSApp.hide_ = ak.NSApp.isHidden = self.broken
+            for name, call in {"faded": lambda: c.faded_(None), "moved": lambda: c.moved_(None),
+                               "tuck": c.tuck, "stay": c.stay, "prepare": c.prepare}.items():
+                c.tucking = True
+                with self.subTest(name), self.assertLogs("mt", "ERROR"):
+                    call()
 
 
 class Mouth(unittest.TestCase):

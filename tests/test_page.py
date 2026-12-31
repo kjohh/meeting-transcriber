@@ -489,6 +489,30 @@ class List(PageCase):
         self.click('[data-a="unpick"]')
         self.assertEqual(self.picked(), [])
 
+    def test_a_range_begins_at_the_one_on_screen(self):
+        """Also when the app went there by itself. Too many picked is too many deleted."""
+        self.show(2)
+        self.http.delete(f"/meetings/{self.ids[2]}")
+        self.until(lambda: self.current() == self.ids[3])
+        self.press(4, shiftKey=True)
+        self.assertEqual(self.picked(), [3, 4])
+        self.key("Escape")
+        self.press(0, metaKey=True)                         # and not at one taken back
+        self.key("Escape")
+        self.press(4, shiftKey=True)
+        self.assertEqual(self.picked(), [3, 4])
+
+    def test_only_those_in_the_list_are_picked(self):
+        self.press(1, metaKey=True)
+        self.press(3, metaKey=True)
+        self.assertEqual(self.picked(), [0, 1, 3])
+        self.js("const q = document.querySelector('#q'); q.value = 'M1'; q.dispatchEvent(new Event('input', {bubbles: true}))")
+        self.until(lambda: self.js("return document.querySelectorAll('.m').length") == 1)
+        self.assertEqual(self.picked(), [3])
+        self.key("Backspace")
+        self.yes()
+        self.until(lambda: self.left() == [0, 1, 2, 4])
+
     def test_delete_several(self):
         self.press(2, shiftKey=True)
         self.key("Backspace")

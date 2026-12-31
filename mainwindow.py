@@ -13,15 +13,32 @@ window is seen going into it (swallow.py).
 
 Everything here runs on the main thread.
 """
+import functools
+import logging
+
 import AppKit
 import objc
 from Foundation import NSNotificationCenter, NSObject, NSUserDefaults
 
 import swallow
 
+log = logging.getLogger("mt")
+
 FADE = 0.22             # seconds
 
 _chrome = None
+
+
+def _safe(f):
+    """Nothing about how the window comes and goes may end the app, and a
+    recording with it: see swallow._safe()."""
+    @functools.wraps(f)
+    def call(self, *args):
+        try:
+            f(self, *args)
+        except Exception:
+            log.exception("the main window: %s", f.__name__)
+    return call
 
 
 class _Chrome(NSObject):
@@ -72,6 +89,10 @@ class _Chrome(NSObject):
         self.window.toolbar().setVisible_(False)
 
     def windowed_(self, _note):
+        _safe(_Chrome.windowed)(self)
+
+    @objc.python_method
+    def windowed(self):
         self.window.toolbar().setVisible_(True)
         if self.tucking:
             self.tuck()
@@ -83,6 +104,10 @@ class _Chrome(NSObject):
         return bool(AppKit.NSApp.isHidden() or self.window.isMiniaturized())
 
     def moved_(self, _note):
+        _safe(_Chrome.moved)(self)
+
+    @objc.python_method
+    def moved(self):
         self.tucking = False
         if AppKit.NSApp.isHidden():
             self.window.setAlphaValue_(0.0)     # it fades in when it returns
@@ -100,6 +125,7 @@ class _Chrome(NSObject):
         AppKit.NSAnimationContext.endGrouping()
 
     @objc.python_method
+    @_safe
     def tuck(self):
         if self.away():
             return
@@ -107,13 +133,29 @@ class _Chrome(NSObject):
         if self.window.styleMask() & AppKit.NSWindowStyleMaskFullScreen:
             self.window.toggleFullScreen_(None)     # windowed_ carries on
             return
-        hole = self.mouth and self.mouth()
+        try:
+            hole = self.mouth and self.mouth()
+        except Exception:                           # no screen at all, say
+            log.exception("nowhere for the window to go")
+            hole = None
         if not hole:
             return self.dissolve()
         self.prepare()
         swallow.run(hole, self.covered, self.leave, self.dissolve)
 
     @objc.python_method
+    @_safe
+    def stay(self):
+        """The recording ended before the window was gone, or the window is not
+        to go at all: it may be invisible by now."""
+        self.tucking = False
+        swallow.cancel()
+        NSObject.cancelPreviousPerformRequestsWithTarget_selector_object_(self, b"faded:", None)
+        if not self.away():
+            self.fade(1.0)
+
+    @objc.python_method
+    @_safe
     def prepare(self):
         """tuck() is about to come."""
         if not self.away() and not swallow.prepared():
@@ -130,15 +172,20 @@ class _Chrome(NSObject):
     def dissolve(self):
         if not self.tucking:
             return
-        self.fade(0.0)
-        # Not the animation's completion handler: with the display asleep
-        # animations stand still and the window would never go.
-        self.performSelector_withObject_afterDelay_(b"faded:", None, FADE)
+        try:
+            self.fade(0.0)
+            # Not the animation's completion handler: with the display asleep
+            # animations stand still and the window would never go.
+            self.performSelector_withObject_afterDelay_(b"faded:", None, FADE)
+        except Exception:
+            log.exception("the window goes without fading")
+            self.leave()
 
     def faded_(self, _):
         self.leave()
 
     @objc.python_method
+    @_safe
     def leave(self):
         if self.tucking:
             AppKit.NSApp.hide_(None)
@@ -198,8 +245,9 @@ def tuck():
 
 
 def stay():
-    """tuck() isn't coming after all."""
-    swallow.cancel()
+    """tuck() isn't coming after all, or there is no longer a reason for it."""
+    if _chrome is not None:
+        _chrome.stay()
 
 
 def back():
