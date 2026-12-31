@@ -4,6 +4,7 @@ real calendar: EventKit's store is a stand-in, and macOS is never asked."""
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
@@ -368,6 +369,95 @@ class Named(CalendarCase):
         self.assertEqual(self.title(mid), "second")
         A._name_by_calendar(mid, 60.0)          # a slow first look comes too late
         self.assertEqual(self.title(mid), "second")
+
+    def devices(self):
+        """What /start and /stop need besides the calendar. The microphone
+        delivers in real time; system audio is ready after a moment."""
+        class Mic:
+            def __init__(self, callback, blocksize, **_):
+                self.on = False
+                self.run = lambda: [callback(silence(0.1).reshape(-1, 1), blocksize, None, None) or time.sleep(0.02)
+                                    for _ in iter(lambda: self.on, False)]
+
+            def start(self):
+                self.on = True
+                threading.Thread(target=self.run, daemon=True).start()
+
+            def stop(self):
+                self.on = False
+
+            close = stop
+
+        for on, name, value in ((A.sd, "InputStream", Mic), (A, "BINARY", __file__),
+                                (A, "_sys_capture_supervisor", lambda: (time.sleep(0.3), A._sys_ready.set())),
+                                (A, "_system_audio_permission", lambda: "authorized"),
+                                (A, "_ensure_local_worker", lambda path: None),
+                                (A, "_start_caffeinate", lambda: None), (A, "_stop_caffeinate", lambda: None)):
+            p = mock.patch.object(on, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_name_is_there_during_the_meeting(self):
+        """Through /start and /stop. When /start answers there is no sound yet,
+        and so no time to look up."""
+        self.devices()
+        self.calendar(entry("現在的會議", 0, 60))
+        A.save_calendar("on")
+        looks = []
+        find = lambda start, end: (looks.append(round(end - start)), time.sleep(0.3)) and (
+            "found", {"title": "現在的會議", "start": start, "end": end, "people": []})
+        with mock.patch.object(C, "find", find):
+            mid = self.post("/start", language="en", backend="local")["meeting"]
+            self.wait(lambda: self.title(mid) == "現在的會議", 5)
+            self.assertEqual((self.on_disk(mid)["ended"], looks), (None, [A.CALENDAR_AHEAD]))
+            self.assertIn("現在的會議", [m["title"] for m in self.sent("meeting")])
+            self.patch(mid, "Mine")
+            time.sleep(1)
+            self.post("/stop")
+            self._wait_idle()
+        self.assertEqual(len(looks), 2)
+        m = self.on_disk(mid)
+        self.assertEqual((m["title"], m["event"]["title"], m["event_guess"]), ("Mine", "現在的會議", False))
+
+    def test_looking_does_not_hold_up_the_recording(self):
+        """The calendar hangs; the audio still gets to the disk."""
+        self.devices()
+        store = self.calendar(MEETING)
+        store.wait = threading.Event()
+        self.addCleanup(store.wait.set)
+        A.save_calendar("on")
+        mid = self.post("/start", language="en", backend="local")["meeting"]
+        self.wait(lambda: store.read == 1, 5)
+        before = A._session.track.seconds
+        self.wait(lambda: A._session.track.seconds > before + 0.3, C.TIMEOUT - 0.5)
+        self.assertIsNone(self.on_disk(mid)["event"])   # it still hangs
+        store.wait.set()
+        self.post("/stop")
+
+    def crashed(self, title=""):
+        """Named when it began, then the app died. It ran for an hour."""
+        self.calendar(entry("first", 0, 15), entry("second", 15, 75))
+        mid = self.recorded(clock=[[0.0, at(8)]], duration=0.0)
+        with self.library.edit(mid) as m:
+            m["ended"] = None
+        A.save_calendar("on")
+        A._name_by_calendar(mid, 60.0)
+        self.assertEqual(self.title(mid), "first")
+        if title:
+            self.patch(mid, title)
+        self.library.recover(lambda _: 3600.0)
+        A._name_the_rest()
+        self._wait_idle()
+        return self.on_disk(mid)
+
+    def test_a_guess_is_looked_up_again_after_a_crash(self):
+        m = self.crashed()
+        self.assertEqual((m["title"], m["event"]["title"], m["event_guess"]), ("second", "second", False))
+        self.assertNotIn("event_guess", self.get("/meetings")["meetings"][0])
+
+    def test_a_typed_name_survives_the_crash(self):
+        m = self.crashed("Mine")
+        self.assertEqual((m["title"], m["event"]["title"]), ("Mine", "second"))
 
     def test_a_real_recording(self):
         self.calendar(entry("現在的會議", 0, 60))

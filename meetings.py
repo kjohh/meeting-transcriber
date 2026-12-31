@@ -53,6 +53,7 @@ _DEFAULTS: dict[str, Any] = {
     "audio": None,           # see meeting_audio.py; None = none was ever kept
     "event": None,           # its calendar entry {title, start, end, people}; {} = none; None = not looked up
     "event_title": "",       # the title taken from it, to tell it from one the user typed
+    "event_guess": False,    # looked up when the recording had only just started
     "unsaved": False,        # shown on the page and not exported yet (old "draft")
     "lines": [],
 }
@@ -244,7 +245,8 @@ class MeetingStore:
     # ── All meetings ──
 
     def summary(self, m: dict) -> dict:
-        out = {k: v for k, v in m.items() if k not in ("lines", "clock", "schema", "unsaved", "event", "event_title")}
+        out = {k: v for k, v in m.items() if k not in ("lines", "clock", "schema", "unsaved",
+                                                       "event", "event_title", "event_guess")}
         out["line_count"] = sum(1 for l in m["lines"] if l.get("tag") != "dropped")
         out["in_person"] = in_person(m)
         return out

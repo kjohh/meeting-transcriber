@@ -588,6 +588,7 @@ def _name_by_calendar(mid: str, ahead: float = 0.0) -> str:
             untouched = m["title"] in (meetings.default_title(m), m["event_title"])
             m["event"] = {k: event[k] for k in ("title", "start", "end", "people")} if event else {}
             m["event_title"] = m["event"].get("title", "")
+            m["event_guess"] = bool(ahead)
             if untouched:
                 m["title"] = m["event_title"] or meetings.default_title(m)
         _broadcast_meeting(m)
@@ -606,7 +607,8 @@ def _name_soon(mid: str, ahead: float = 0.0):
 
 
 def _name_the_rest():
-    """The recordings that were never looked up, newest first."""
+    """The recordings that were never looked up, or only when they had just
+    started (the app ended before they did), newest first."""
     def _do():
         for s in _library.list():
             if load_calendar() != "on":
@@ -614,7 +616,8 @@ def _name_the_rest():
             if s["kind"] != "recording" or _meeting_state(s["id"]) != "ready":
                 continue
             try:
-                known = _library.get(s["id"])["event"] is not None
+                m = _library.get(s["id"])
+                known = m["event"] is not None and not m["event_guess"]
             except Exception:
                 continue
             if not known and _name_by_calendar(s["id"]) not in ("found", "none", "unknown"):
@@ -1794,6 +1797,8 @@ class RecordingTrack:
             with _library.lock:
                 self._meeting["clock"].append([round(self.origin / SAMPLE_RATE, 2), round(epoch, 2)])
                 _library.save(self._meeting)
+            if len(self._meeting["clock"]) == 1:    # before this there is no time to look up
+                _name_soon(self._meeting["id"], CALENDAR_AHEAD)
 
     def _failed(self, e: Exception) -> None:
         """Out of disk space or the like: the transcript goes on without it."""
@@ -2140,7 +2145,6 @@ def route_start():
         _start_caffeinate()
 
     _broadcast_meeting(session.meeting)
-    _name_soon(session.meeting["id"], CALENDAR_AHEAD)
     # Tell the UI when the bundled small model is standing in, so it can say
     # the better model is coming (and will be used from the next meeting).
     return jsonify({"ok": True, "fallback_model": using_fallback, "meeting": session.meeting["id"]})
