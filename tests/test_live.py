@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import numpy as np
@@ -306,6 +307,24 @@ class Export(AppCase):
     def test_markdown_with_details_keeps_its_header_once(self):
         out = self.http.get(f"/meetings/{self.meeting(30.0)}/export?format=md&details=1").get_data(as_text=True)
         self.assertEqual((out.count("# Plan"), out.count("會議時間"), out.count("長度")), (1, 1, 1))
+
+    def test_markdown_in_english_is_in_english(self):
+        self.post("/look", lang="en")
+        mid = self.stored(A.meetings.make_line(ts="10:00:00", text="Hello"), duration=600,
+                          when=datetime(2026, 3, 2, 10, 0))
+        out = self.http.get(f"/meetings/{mid}/export?format=md&details=1&brief=1")
+        text = out.get_data(as_text=True)
+        self.assertEqual(re.findall(r"[\u4e00-\u9fff：（）]", text), [])
+        self.assertTrue(text.startswith("# Meeting 2026-03-02 10:00\n"), text)
+        self.assertIn("- Meeting time: 2026-03-02 10:00\n- Exported: ", text)
+        self.assertIn("- Lines: 1\n", text)
+        self.assertIn("Meeting 2026-03-02 10-00.md", out.headers["Content-Disposition"])
+
+    def test_a_name_without_letters_still_gives_a_file_name(self):
+        for title in ("...", "/", " - "):
+            m = {**self.library.create(when=datetime(2026, 3, 2, 10, 0)), "title": title}
+            self.assertEqual(A._export_name(m, "md"), "會議 2026-03-02 10-00.md")
+        self.assertEqual(A._export_name({**m, "title": "A/B: plan."}, "txt"), "A-B- plan.txt")
 
     def test_search_finds_translations(self):
         mid = self.meeting(30.0)

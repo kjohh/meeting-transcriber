@@ -638,10 +638,17 @@ def _event_lines(event: Optional[dict], en: bool, title: str) -> list[tuple[str,
     return [r for r in rows if r[1]]
 
 
+def _title(m: dict, en: bool) -> str:
+    """The title for an export. One that nobody chose is in Chinese on disk;
+    the page shows it in the language of the interface as well."""
+    default = m["kind"] == "recording" and m["title"] == meetings.default_title(m)
+    return re.sub(r"^會議 (?=\d{4}-)", "Meeting ", m["title"]) if en and default else m["title"]
+
+
 def _about(m: dict, en: bool) -> list[tuple[str, str]]:
     minutes = max(1, round((m.get("duration") or 0) / 60))
     vocab = (", " if en else "、").join(_vocab_lines())
-    return [("Meeting" if en else "會議", m["title"]),
+    return [("Meeting" if en else "會議", _title(m, en)),
             ("Time" if en else "時間", m["started"].replace("T", " ")[:16]),
             ("Length" if en else "長度", f"{minutes} min" if en else f"{minutes} 分鐘"),
             *_event_lines(_calendar_event(m)[1], en, m["title"]),
@@ -715,10 +722,13 @@ def format_transcript(lines: list[dict], fmt: str, meeting: Optional[dict] = Non
     start time go into the Markdown header."""
     if fmt != "md":
         return "\n".join(_format_line(l, _who(l, meeting)) for l in lines)
-    about = [f"- 會議時間：{meeting['started'].replace('T', ' ')[:16]}"] if meeting else []
-    out = [f"# {meeting['title'] if meeting else '會議逐字稿'}", "", *about,
-           f"- 匯出時間：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
-           f"- 段數：{sum(1 for l in lines if l.get('tag') != 'dropped')}", ""]
+    en = load_look()["lang"] == "en"
+    rows = [("Exported" if en else "匯出時間", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            ("Lines" if en else "段數", sum(1 for l in lines if l.get("tag") != "dropped"))]
+    if meeting:
+        rows.insert(0, ("Meeting time" if en else "會議時間", meeting["started"].replace("T", " ")[:16]))
+    out = [f"# {_title(meeting, en) if meeting else 'Transcript' if en else '會議逐字稿'}", "",
+           *(f"- {k}{': ' if en else '：'}{v}" for k, v in rows), ""]
     for l in lines:
         head = f"**{l.get('ts', '')}**"
         tag = l.get("tag", "")
@@ -2763,7 +2773,12 @@ def route_calendar():
 
 
 def _export_name(m: dict, fmt: str) -> str:
-    return re.sub(r'[/:\\\x00-\x1f]+', "-", m["title"]).strip(" .-")[:80] + f".{fmt}"
+    def usable(title):
+        return re.sub(r'[/:\\\x00-\x1f]+', "-", title).strip(" .-")[:80]
+
+    en = load_look()["lang"] == "en"
+    # Of "..." nothing is left, and ".md" would be a hidden file.
+    return (usable(_title(m, en)) or usable(_title({**m, "title": meetings.default_title(m)}, en))) + f".{fmt}"
 
 
 @app.route("/meetings/<mid>/audio")
