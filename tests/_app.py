@@ -87,9 +87,10 @@ class AppCase(unittest.TestCase):
         self.events = []
         self.library = meetings.MeetingStore(
             os.path.join(self.tmp, "meetings"),
-            trash=lambda p: shutil.move(p, os.path.join(self.trash, os.path.basename(p))))
+            trash=lambda p: shutil.move(p, os.path.join(self.trash, os.path.basename(p))),
+            on_unsaved=lambda on: A._unsaved_changed(on))
         for name, value in {
-            "_library": self.library, "_lines": [], "_view": [], "_pending_draft": [],
+            "_library": self.library, "_notices": [], "_finishing": set(), "_lines": [], "_view": [], "_pending_draft": [],
             "_session": None, "_uploading": set(), "_recording": False, "_paused": False,
             "_mic_buf": [], "_sys_buf": [], "_prompt_chain": [], "_backend": "local", "_language": "en",
             "CONFIG_FILE": os.path.join(self.tmp, ".config.json"),

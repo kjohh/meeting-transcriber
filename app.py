@@ -411,7 +411,7 @@ _buf_lock = threading.Lock()
 # _library.lock.
 _lines: list[dict] = []
 _view: list[dict] = []
-_library = meetings.MeetingStore(MEETINGS_DIR)
+_library = meetings.MeetingStore(MEETINGS_DIR, on_unsaved=lambda on: _unsaved_changed(on))
 
 # EN→ZH live translation toggle. Off by default — the user opts in per session.
 # Mirrors the config "translate" flag; set on launch and via /translate.
@@ -436,6 +436,25 @@ def _broadcast(event_type: str, data):
             q.put_nowait({"type": event_type, "data": data})
         except queue.Full:
             pass
+
+
+# What the user has to know for as long as it is so, in the order it began. A
+# notice is a key; its words are in static/text.js, and both windows show it.
+#   mic_lost    the microphone stopped and can't be reopened
+#   sys_silent  something is playing, but nothing of it is captured
+#   not_saved   a transcript is not on disk; tried again until it is
+#   audio_lost  the recording could not be written on; the transcript goes on
+_notices: list[str] = []
+
+
+def _notice(key: str, on: bool):
+    """Turn a notice on or off. A page that connects later gets the ones that
+    are on from its first event."""
+    if on and key not in _notices:
+        _notices.append(key)
+    elif not on and key in _notices:
+        _notices.remove(key)
+    _broadcast("notice", {"key": key, "on": on})
 
 
 def _set_status(msg: str):
@@ -765,6 +784,24 @@ def save_export_format(fmt: str):
 _pending_draft: list[str] = []
 
 
+# Seconds between attempts to write what a full disk refused.
+SAVE_RETRY = 10.0
+
+
+def _unsaved_changed(on: bool):
+    """The library has a transcript it can't write, or none any more. Called
+    under its lock."""
+    _notice("not_saved", on)
+    if on:
+        threading.Thread(target=_retry_saves, args=(_library,), daemon=True, name="save-retry").start()
+
+
+def _retry_saves(library: meetings.MeetingStore):
+    time.sleep(SAVE_RETRY)
+    while library.retry():
+        time.sleep(SAVE_RETRY)
+
+
 def open_library():
     """At launch, before the page loads: move the old draft in, close meetings
     a crash left open, and leave the slow part (audio) to a thread."""
@@ -803,6 +840,22 @@ def _mark_unsaved(on: bool):
         for m in _view:
             m["unsaved"] = on
             _library.save(m)
+
+
+def _unfinished() -> str:
+    """What would be lost or cut short if the app ended now, the worst first:
+    a key of QUIT_WORDS, or ""."""
+    if _library.unsaved():
+        return "unsaved"
+    if _recording:
+        return "recording"
+    # /stop takes a moment before it gets to _finishing, and holds this lock.
+    last = _session and _session.meeting
+    if _finishing or _lifecycle_lock.locked() and last and last["ended"] is None and _library.is_live(last["id"]):
+        return "finishing"
+    if _uploading:
+        return "uploading"
+    return "retranscribing" if _retranscribe["active"] else ""
 
 
 def _meeting_state(mid: str) -> str:
@@ -1814,7 +1867,7 @@ class RecordingTrack:
         """Out of disk space or the like: the transcript goes on without it."""
         log.error("recording to disk stopped: %s", e)
         self._writer = None  # what is on disk so far is kept
-        _set_status("⚠ 無法寫入錄音檔，這場會議接下來只保留逐字稿。")
+        _notice("audio_lost", True)     # until the next recording or upload
 
 
 @dataclass
@@ -1862,6 +1915,7 @@ def _begin_session(language: str, backend: str) -> Session:
         kind="recording", language=language, backend=backend, sys_speech=0.0, unsaved=True,
         model=resolve_local_model(language)[0] if backend == "local" else load_cloud_model())
     keep = load_audio_retention() != "off"
+    _notice("audio_lost", False)
     track = RecordingTrack(m, os.path.join(_library.dir(m["id"]), meeting_audio.WAV) if keep else None)
     with _library.lock:
         if track.on_disk:
@@ -1947,7 +2001,7 @@ def events():
     def generate():
         try:
             # send initial state on connect
-            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe)})}\n\n"
+            yield f"data: {json.dumps({'type':'init','has_key':has_api_key_nonblocking(),'lines':_lines,'recording':_recording,'paused':_paused,'language':_language,'backend':load_backend(),'cloud_model':load_cloud_model(),'zh_model':load_zh_model(),'translate':load_translate(),'translate_usage':dict(_translate_usage),'models':_model_status_payload(),'onboarding_completed':load_onboarding_completed(),'translocated':is_translocated(),'draft':_draft_summary(),'version':APP_VERSION,'download':dict(_download_state),'update':_update_info,'export_format':load_export_format(),'audio_retention':load_audio_retention(),'calendar':load_calendar(),'look':load_look(),'strip':load_strip(),'meeting':_session.meeting['id'] if _recording and _session else None,'retranscribe':dict(_retranscribe),'notices':list(_notices)})}\n\n"
             while True:
                 try:
                     event = q.get(timeout=25)
@@ -2294,6 +2348,8 @@ def route_upload():
     with _library.lock:
         _uploading.add(meeting["id"])
         _view.append(meeting)
+    if not _recording:
+        _notice("audio_lost", False)
     _broadcast_meeting(meeting)
 
     def _on_lines(lines: list[dict]):
@@ -2368,6 +2424,7 @@ def _keep_upload(meeting: dict, wav: str) -> str:
         os.replace(dest + ".part", dest)   # audio.wav is never half a file
     except OSError as e:
         log.warning("upload's audio not kept: %s", e)
+        _notice("audio_lost", True)
         return wav if os.path.exists(wav) else dest + ".part"
     with _library.lock:
         meeting["audio"] = {"file": meeting_audio.WAV, "channels": 1,
@@ -2655,6 +2712,17 @@ def _no_such_meeting(_):
     return jsonify({"ok": False, "error": "找不到這場會議"}), 404
 
 
+@app.errorhandler(meetings.MeetingDamaged)
+def _damaged_meeting(_):
+    return jsonify({"ok": False, "error": "這場會議的檔案損壞，讀不出內容"}), 409
+
+
+@app.errorhandler(meetings.NotSaved)
+def _not_saved(e):
+    log.warning("change not saved: %s", e)
+    return jsonify({"ok": False, "error": "存不進磁碟，可能是空間不夠"}), 507
+
+
 @app.route("/meetings")
 def route_meetings():
     return jsonify({"ok": True, "meetings": [_meeting_summary(s) for s in _library.list()]})
@@ -2784,10 +2852,12 @@ def _export_name(m: dict, fmt: str) -> str:
 @app.route("/meetings/<mid>/audio")
 def route_meeting_audio(mid):
     """The recording, with Range support: <audio> in WKWebView asks for the
-    first two bytes to see whether it can seek, and won't play otherwise."""
-    m = _library.get(mid)
+    first two bytes to see whether it can seek, and won't play otherwise.
+    ?file= is the one the caller has begun with. After the conversion the same
+    ranges are other bytes, so that one is gone then, not replaced unnoticed."""
+    m = _library.look(mid)
     path = meeting_audio.path_of(_library, m)
-    if path is None:
+    if path is None or request.args.get("file", os.path.basename(path)) != os.path.basename(path):
         return jsonify({"ok": False, "error": "這場會議沒有錄音檔"}), 404
     if _meeting_state(mid) in ("recording", "paused", "finishing"):
         return jsonify({"ok": False, "error": "這場會議還在錄音"}), 409
@@ -2827,7 +2897,7 @@ def route_retranscribe(mid):
     if backend == "cloud" and not key:
         return jsonify({"ok": False, "error": "雲端模式需要 Groq 金鑰，或切換到本機模式。"}), 400
     with _library.lock:
-        m = _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
         if _retranscribe["active"]:
@@ -2851,9 +2921,10 @@ def route_retranscribe_cancel(mid):
 
 @app.route("/meetings/<mid>/versions")
 def route_versions(mid):
-    """Transcripts replaced by a re-transcription, newest first."""
-    _library.get(mid)
-    return jsonify({"ok": True, "versions": _library.versions(mid)})
+    """Transcripts replaced by a re-transcription or by going back to another
+    one, newest first. "current": reads the same as the meeting does now."""
+    now = _library.look(mid)["lines"]
+    return jsonify({"ok": True, "versions": [{**v, "current": v["lines"] == now} for v in _library.versions(mid)]})
 
 
 @app.route("/meetings/<mid>/versions/<vid>/restore", methods=["POST"])
@@ -2861,10 +2932,11 @@ def route_version_restore(mid, vid):
     """Bring an earlier transcript back. The current one becomes a version, so
     this can be undone the same way."""
     with _library.lock:
-        _library.get(mid)
+        m = _library.look(mid)
         if (busy := _busy(mid)) is not None:
             return busy
-        _swap_lines(mid, lambda: _library.restore_version(mid, vid))
+        fields = meeting_audio.rebuilt(_library, m)
+        _swap_lines(mid, lambda: _library.restore_version(mid, vid, **fields))
         m = _library.snapshot(mid)
     _broadcast_meeting(m)
     return jsonify({"ok": True, "meeting": {**_meeting_summary(m), "lines": m["lines"]}})
@@ -4582,6 +4654,7 @@ def _retranscribe_meeting(mid: str, backend: str, language: str, key: str):
                    "model": resolve_local_model(language)[0] if backend == "local" else CLOUD_MODEL_BATCH}
         if labeler is not None:
             changes["sys_speech"] = round(labeler.sys_speech, 2)
+        changes.update(meeting_audio.rebuilt(_library, m))
         _swap_lines(mid, lambda: _library.replace_lines(mid, lines, **changes))
         _retranscribe_event(active=False, state="done")
     except Cancelled:
@@ -4743,6 +4816,7 @@ if __name__ == "__main__":
     # /stop already cleans these up on the happy path — this catches the
     # paths where /stop never fires.
     def _shutdown_cleanup():
+        _library.retry()        # the last chance for what a full disk refused
         _stop_caffeinate()
         if _swift_proc is not None:
             _terminate_process(_swift_proc, "coreaudio_tap", soft_timeout=1.0)

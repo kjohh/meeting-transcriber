@@ -144,7 +144,11 @@ def decode_wav(src: str, out: str, channels: int) -> None:
 # ─── A meeting's audio ────────────────────────────────────────────────────────
 
 def path_of(store: MeetingStore, m: dict) -> Optional[str]:
-    """The audio file that is really there, or None."""
+    """The audio file that is really there, or None. A damaged meeting can't
+    name it; an m4a gets its name only when it is complete."""
+    if m.get("damaged"):
+        found = (os.path.join(store.dir(m["id"]), n) for n in (M4A, WAV))
+        return next((p for p in found if os.path.exists(p)), None)
     name = (m.get("audio") or {}).get("file")
     if name not in (WAV, M4A):
         return None
@@ -180,7 +184,7 @@ def convert(store: MeetingStore, mid: str) -> bool:
                 name = M4A if done else WAV
                 m["audio"] = {"file": name, "channels": channels, "seconds": round(seconds, 2),
                               "bytes": os.path.getsize(os.path.join(folder, name)), "state": "ready"}
-            if done:                            # only once meeting.json names the new file
+            if done and not store.unsaved():    # only once meeting.json names the new file
                 _remove(wav)
         except (MeetingNotFound, OSError, ValueError) as e:
             log.warning("audio of %s not updated: %s", mid, e)
@@ -194,13 +198,37 @@ def decode(store: MeetingStore, mid: str, out: str) -> int:
     """Write the meeting's audio to *out* as a 16 kHz WAV; returns its channel
     count. Waits for a running conversion, which would remove the source."""
     with _convert_lock:
-        m = store.get(mid)
+        m = store.look(mid)
         src = path_of(store, m)
         if src is None:
             raise FileNotFoundError("no audio")
-        channels = 2 if m["audio"].get("channels") == 2 else 1
+        audio = rebuilt(store, m)["audio"] if m.get("damaged") else m["audio"]
+        channels = 2 if audio.get("channels") == 2 else 1
         decode_wav(src, out, channels)
         return channels
+
+
+def rebuilt(store: MeetingStore, m: dict) -> dict:
+    """What a damaged meeting's folder still tells about it, as fields for its
+    new meeting.json. {} for any other."""
+    if not m.get("damaged"):
+        return {}
+    path, audio, seconds, kind = path_of(store, m), None, 0.0, "recording"
+    if path is not None:
+        if path.endswith(WAV):
+            seconds = repair_wav(path)
+            with wave.open(path, "rb") as w:
+                channels = w.getnchannels()
+        else:
+            info = _run("afinfo", path)
+            length = re.search(r"estimated duration: ([\d.]+) sec", info)
+            seconds, channels = float(length.group(1)) if length else 0.0, 2 if re.search(r"\b2 ch,", info) else 1
+        kind = "recording" if channels == 2 else "upload"
+        audio = {"file": os.path.basename(path), "channels": channels, "seconds": round(seconds, 2),
+                 "bytes": os.path.getsize(path), "state": "ready"}
+    ended = datetime.fromisoformat(m["started"]) + timedelta(seconds=seconds)
+    return {"kind": kind, "audio": audio, "duration": round(seconds, 2),
+            "ended": ended.isoformat(timespec="seconds")}
 
 
 def remove(store: MeetingStore, mid: str, reason: str) -> bool:
