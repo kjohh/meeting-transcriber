@@ -346,9 +346,10 @@ _on_recording = None     # called with True / False (and whether the window may 
 
 
 def _set_quit_guard(on: bool):
-    """Ask before closing the window only while a recording is running.
-    pywebview reads `confirm_close` at close time, so flipping it here is
-    enough (a custom `closing` handler that opens a dialog deadlocks ⌘Q)."""
+    """Ask before closing the window. pywebview reads `confirm_close` at close
+    time, so flipping it here is enough (a custom `closing` handler that opens
+    a dialog deadlocks ⌘Q). _before_quit sets it from _unfinished(), which
+    knows about more than a running recording."""
     if _main_window is not None:
         _main_window.confirm_close = on
 
@@ -4844,6 +4845,40 @@ UI_LOCALIZATION_EN = {
     "cocoa.menu.paste": "Paste",
     "cocoa.menu.selectAll": "Select All",
 }
+# The question, and the button that goes on instead, for each _unfinished().
+QUIT_WORDS = {
+    "zh": {
+        "unsaved": ("有逐字稿還沒存到磁碟，可能是空間不夠。現在結束 App，沒存到的內容會不見。確定要結束嗎？", "先不結束"),
+        "recording": (UI_LOCALIZATION["global.quitConfirmation"], UI_LOCALIZATION["global.cancel"]),
+        "finishing": ("會議的最後幾句還在轉錄。現在結束 App，那幾句不會出現在逐字稿裡。確定要結束嗎？", "等它轉完"),
+        "uploading": ("匯入的檔案還在轉錄。現在結束 App，只會留下已經轉好的部分。確定要結束嗎？", "繼續轉錄"),
+        "retranscribing": ("還在重新轉錄。現在結束 App，會保留原本的逐字稿，這次重轉的不會留下。確定要結束嗎？", "繼續轉錄"),
+    },
+    "en": {
+        "unsaved": ("Part of a transcript is not on disk yet, perhaps because the disk is full. If you quit now, "
+                    "that part is lost. Quit anyway?", "Don’t quit"),
+        "recording": (UI_LOCALIZATION_EN["global.quitConfirmation"], UI_LOCALIZATION_EN["global.cancel"]),
+        "finishing": ("The last lines of the meeting are still being transcribed. If you quit now, they will be "
+                      "missing from the transcript. Quit anyway?", "Wait for them"),
+        "uploading": ("Your file is still being transcribed. If you quit now, only what is done so far is kept. "
+                      "Quit anyway?", "Keep going"),
+        "retranscribing": ("A meeting is still being transcribed again. If you quit now, it keeps the transcript "
+                           "it has. Quit anyway?", "Keep going"),
+    },
+}
+
+
+class WindowWords(dict):
+    """The window's strings for pywebview. It reads the question it asks before
+    quitting before it tells anyone that the user wants to quit, so that one is
+    worked out as it is read."""
+
+    def __getitem__(self, key):
+        if key in ("global.quitConfirmation", "global.cancel") and (what := _unfinished()):
+            return QUIT_WORDS[load_look()["lang"]][what][key == "global.cancel"]
+        return super().__getitem__(key)
+
+
 # Our own menus.
 MENU_EN = {
     "檢查更新…": "Check for Updates…",
@@ -5124,6 +5159,10 @@ if __name__ == "__main__":
         mainwindow.dress(window.native, on_away=lambda _away: _which_window())
     window.events.before_show += _dress
 
+    def _words():           # there from here on, and not handed out yet
+        window.localization = WindowWords(window.localization)
+    window.events.initialized += _words
+
     # The bar that floats over the call while recording. It is there exactly
     # while the window is not. All of this runs on the main thread.
     import strip
@@ -5156,6 +5195,8 @@ if __name__ == "__main__":
         AppHelper.callAfter(mainwindow.back)
 
     def _before_quit():
+        _library.retry()
+        _set_quit_guard(bool(_unfinished()))
         if window.confirm_close:
             _front()            # the question belongs to a window one can see
     window.events.closing += _before_quit

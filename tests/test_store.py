@@ -309,6 +309,52 @@ time.sleep(60)
             self.assertIsNone(A.claim_data_folder(0))
 
 
+class Quitting(FakeDevices):
+    """What the question says, and that there is one."""
+
+    def asked(self):
+        """pywebview's own steps when the window closes, up to the question."""
+        from webview.platforms.cocoa import BrowserView
+        said = []
+        window = mock.Mock(localization=A.WindowWords(A.UI_LOCALIZATION), confirm_close=False)
+        window.events.closing.set = lambda: A._set_quit_guard(bool(A._unfinished()))     # as _before_quit
+        with mock.patch.object(A, "_main_window", window), mock.patch.object(
+                BrowserView, "display_confirmation_dialog", lambda ok, cancel, text: said.append((cancel, text))):
+            BrowserView.should_close(window)
+        return said[0] if said else None
+
+    def test_until_the_last_chunk_is_through(self):
+        self.assertIsNone(self.asked())
+        self.start()
+        self.talk()
+        cancel, text = self.asked()
+        self.assertEqual((cancel, text), ("繼續錄音", A.UI_LOCALIZATION["global.quitConfirmation"]))
+        with mock.patch.object(A, "_stop_caffeinate", lambda: time.sleep(0.5)):    # inside /stop
+            stop = self.stop_in_background()
+            self.wait(lambda: not A._recording)
+            self.assertEqual((A._finishing, "最後幾句" in self.asked()[1]), (set(), True))
+            self.wait(lambda: A._finishing)
+        self.assertIn("最後幾句", self.asked()[1])
+        self.gate.set()
+        stop.join(10)
+        self._wait_idle()
+        self.assertIsNone(self.asked())
+
+    def test_a_file_and_a_second_transcription(self):
+        with mock.patch.object(A, "_uploading", {"x"}):
+            self.assertIn("匯入的檔案", self.asked()[1])
+        with mock.patch.dict(A._retranscribe, active=True):
+            self.assertIn("重新轉錄", self.asked()[1])
+            self.post("/look", lang="en")
+            cancel, text = self.asked()
+            self.assertIn("transcribed again", text)
+            self.assertEqual(cancel, "Keep going")
+
+    def test_words_for_everything_in_both_languages(self):
+        self.assertEqual(A.QUIT_WORDS["zh"].keys(), A.QUIT_WORDS["en"].keys())
+        self.assertEqual(A.WindowWords(A.UI_LOCALIZATION)["global.cancel"], A.UI_LOCALIZATION["global.cancel"])
+
+
 class Deleting(AppCase):
     def test_a_meeting_deleted_while_its_audio_is_converted_stays_away(self):
         m = self.library.create(ended=meetings.now_iso())
