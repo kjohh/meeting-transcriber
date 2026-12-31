@@ -1,6 +1,6 @@
 // Runs the parts of the capture helper that need no audio device, and prints
 // what came out as "name value" lines for tests/test_tap.py. Built from there
-// together with Convert.swift.
+// together with Convert.swift and Clock.swift.
 import AVFoundation
 
 @main struct Check {
@@ -56,5 +56,43 @@ import AVFoundation
                 print("tone/\(Int(rate))/\(frames)", dirt(out), Double(out.count) / 80000)
             }
         }
+
+        // ── Clocks: what each step settles on.
+        func walk(_ name: String, _ steps: (inout ClockChoice, (String) -> Void) -> Void) {
+            var choice = ClockChoice(), seen: [String] = []
+            steps(&choice) { seen.append($0) }
+            print("clock/\(name)", seen.joined(separator: " "))
+        }
+        for headset in [true, false] {
+            walk("early-in-the-call/\(headset)") { c, say in
+                for _ in 0..<5 { c.onlyZeros(headset: headset); say("\(c.clock.rawValue):\(Int(c.patience))") }
+            }
+            walk("nothing-delivers/\(headset)") { c, say in
+                for _ in 0..<3 { c.stalled(any: false, headset: headset); say(c.clock.rawValue) }
+            }
+            walk("silent-then-tap-only-breaks/\(headset)") { c, say in
+                c.delivers(); c.onlyZeros(headset: headset); say(c.clock.rawValue)
+                c.failed(headset: headset); say(c.clock.rawValue)
+            }
+        }
+        walk("a-proven-one-stays") { c, say in
+            c.heardSound()
+            for _ in 0..<4 { c.onlyZeros(headset: false); say("\(c.clock.rawValue):\(Int(c.patience))") }
+            c.stalled(any: false, headset: false); say(c.clock.rawValue)
+        }
+        walk("a-hiccup-is-no-reason") { c, say in
+            c.delivers(); c.stalled(any: true, headset: false); say(c.clock.rawValue)
+        }
+        walk("proof-belongs-to-the-clock") { c, say in
+            c.heardSound(); c.failed(headset: true)
+            say("\(c.clock.rawValue):\(c.proven):\(Int(c.patience))")
+            c.onlyZeros(headset: true); say("\(c.clock.rawValue):\(c.patience)")
+        }
+
+        var zeros = ZerosCount(), said: [Int] = []
+        for _ in 0..<150 { if let n = zeros.add(0.5) { said.append(n) } }
+        zeros.sound()
+        for _ in 0..<70 { if let n = zeros.add(0.5) { said.append(n) } }
+        print("zeros", said.map(String.init).joined(separator: " "))
     }
 }

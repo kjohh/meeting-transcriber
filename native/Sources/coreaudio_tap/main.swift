@@ -9,7 +9,11 @@
 //   coreaudio_tap              capture: float32 PCM, 16 kHz mono, on stdout.
 //                              stderr protocol: "READY" once audio flows,
 //                              "ERROR:<msg>" on failure (process then exits),
-//                              "NOTE:<msg>" for the app's log.
+//                              "NOTE:<msg>" for the app's log,
+//                              "DROP:<msg>" when running audio broke off and the
+//                              capture was built anew in here,
+//                              "SILENT <n>" at every 30 s of nothing but zeros
+//                              while other programs play.
 //   coreaudio_tap --preflight  print "authorized" | "denied" | "unknown", exit 0.
 //                              Never shows a prompt.
 //   coreaudio_tap --request    show the system prompt (if not decided yet),
@@ -102,6 +106,13 @@ func defaultOutput() -> AudioDeviceID? {
     return id == unknownObject ? nil : id
 }
 
+/// Whether the output device is a Bluetooth one: a poor clock, see Clock.
+func outputIsHeadset() -> Bool {
+    guard let id = defaultOutput() else { return false }
+    let t = read(id, kAudioDevicePropertyTransportType, UInt32(0))
+    return t == kAudioDeviceTransportTypeBluetooth || t == kAudioDeviceTransportTypeBluetoothLE
+}
+
 func deviceUID(_ id: AudioDeviceID) -> String? {
     guard let uid = read(id, kAudioDevicePropertyDeviceUID, nil as Unmanaged<CFString>?) else { return nil }
     return uid?.takeRetainedValue() as String?
@@ -138,23 +149,6 @@ func note(_ text: String) { fputs("NOTE:\(text)\n", stderr) }
 
 // MARK: - Capture
 
-/// What clocks the aggregate device that carries the tap to us.
-///
-/// Not the headset in use, if it can be helped. On AirPods that also served as
-/// the microphone, a capture bound to them ended within two seconds, over and
-/// over, and half of a whole meeting was lost. The only way out of a running
-/// capture was then "output device changed", so most likely each start made
-/// macOS publish the headset anew; that was not seen happening. The tap takes
-/// every process's output, whatever the clock is.
-enum Clock: String, CaseIterable {
-    case builtIn = "built-in", none = "tap-only", output = "output"
-
-    var next: Clock {
-        let all = Clock.allCases
-        return all[(all.firstIndex(of: self)! + 1) % all.count]
-    }
-}
-
 final class SystemAudioTap {
     private var tapID = unknownObject
     private var aggregateID = unknownObject
@@ -168,7 +162,8 @@ final class SystemAudioTap {
     private var timer: DispatchSourceTimer?
     private var stopped = false
 
-    private var clock = Clock.builtIn
+    private var choice = ClockChoice()
+    private var clock: Clock { choice.clock }
     private var clockUID: String?
     private var rate = 0.0
     private var stalls = 0
@@ -186,13 +181,8 @@ final class SystemAudioTap {
     }
     private var heard = Heard()
 
-    // Exact zeros while something plays: a tap that has gone deaf, or a call
-    // where nobody speaks; they look the same. Until a clock has carried any
-    // sound, move on to the next one soon. One that has is never given up,
-    // only built afresh, and rarely: each time could cost half a word.
-    private var proven = false
-    private var patience = 5.0
-    static let stallAfter = 3.0, maxStalls = 3
+    private var zeros = ZerosCount()
+    static let stallAfter = 3.0, maxStalls = 3, lookEvery = 0.5
 
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
@@ -201,7 +191,7 @@ final class SystemAudioTap {
             try buildAny()
             watchDevices()
             let t = DispatchSource.makeTimerSource(queue: control)
-            t.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            t.schedule(deadline: .now() + Self.lookEvery, repeating: Self.lookEvery)
             t.setEventHandler { [weak self] in self?.look() }
             t.resume()
             timer = t
@@ -288,15 +278,18 @@ final class SystemAudioTap {
                 tearDown()
                 if left == 0 { throw error }
                 note("clock=\(clock.rawValue): \(error)")
-                clock = clock.next
+                choice.failed(headset: outputIsHeadset())
             }
         }
     }
 
-    private func rebuild(_ why: String, next: Bool = false) {
+    /// *broke*: audio was running and some of it is lost. Too many of those and
+    /// the app tells the user. *choose*: may settle on another clock.
+    private func rebuild(_ why: String, broke: Bool, choose: () -> Void = {}) {
         note("rebuilding: \(why); \(summary())")
+        if broke { fputs("DROP:\(why)\n", stderr) }
         tearDown()
-        if next { clock = clock.next }
+        choose()
         do { try buildAny() } catch { fail("\(error)") }
     }
 
@@ -335,18 +328,31 @@ final class SystemAudioTap {
         if t - max(h.last, began) > Self.stallAfter {
             stalls += 1
             if stalls > Self.maxStalls { fail("no audio from the tap") }
-            rebuild("no audio for \(Int(Self.stallAfter)) s")
+            let ran = h.last > 0
+            rebuild("no audio for \(Int(Self.stallAfter)) s", broke: ran) {
+                choice.stalled(any: ran, headset: outputIsHeadset())
+            }
             return
         }
-        if h.last > 0 { stalls = 0 }
-        if h.sound > began { (proven, patience) = (true, 60) }
-        if t - h.sound > patience, othersArePlaying() {
-            patience = min(patience * 2, proven ? 300 : 20)
-            rebuild("only zeros while something plays", next: !proven)
-            return
+        if h.last > 0 {
+            stalls = 0
+            choice.delivers()
+        }
+        if h.sound > began {
+            choice.heardSound()
+            if t - h.sound < 1 { zeros.sound() }
+        }
+        if t - h.sound > 1, othersArePlaying() {
+            if let n = zeros.add(Self.lookEvery) { fputs("SILENT \(n)\n", stderr) }
+            if t - h.sound > choice.patience {
+                rebuild("only zeros while something plays", broke: false) {
+                    choice.onlyZeros(headset: outputIsHeadset())
+                }
+                return
+            }
         }
         if let r = read(aggregateID, kAudioDevicePropertyNominalSampleRate, Float64(0)), r > 0, r != rate {
-            rebuild("sample rate \(Int(rate)) -> \(Int(r))")
+            rebuild("sample rate \(Int(rate)) -> \(Int(r))", broke: h.last > 0)
         }
     }
 
